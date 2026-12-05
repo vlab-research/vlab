@@ -12,10 +12,11 @@ handler returns.
 """
 
 import asyncio
+import uuid
 from functools import wraps
 from typing import Annotated
 
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel
 
@@ -50,6 +51,57 @@ async def get_current_user(
 
     except AuthError:
         raise credentials_exception
+
+
+# The path parameter names that identify an organisation. A route whose path
+# has one of these is org-scoped, and `require_org_membership` guards it.
+ORG_PATH_PARAMS = ("org_id", "org")
+
+
+def check_org_member(user_id: str, org_id: str) -> None:
+    """Raise 404 unless `user_id` is a member of `org_id`.
+
+    A malformed id, an org that does not exist and an org the caller is not in
+    all get the same answer, so the org segment cannot be used to probe which
+    orgs exist. Blocking (psycopg): call it from a thread in async code.
+    """
+    not_found = HTTPException(
+        status_code=404, detail=f"Organization not found: {org_id}"
+    )
+    try:
+        # `orgs_lookup.org_id` is a UUID column; a malformed id would be a 500
+        # from the driver rather than a non-member.
+        uuid.UUID(str(org_id))
+    except ValueError:
+        raise not_found
+
+    # Imported here because `db` reads PG_URL at import time, and this module
+    # is imported by code that never touches the database.
+    from .db import user_in_org
+
+    if not user_in_org(user_id, str(org_id)):
+        raise not_found
+
+
+async def require_org_membership(request: Request) -> None:
+    """App-wide dependency: on any route with an org path parameter, 401
+    without valid credentials and 404 unless the caller is a member of that org.
+
+    Installed on the app rather than on each route so that a new org-scoped
+    route cannot be added without it. Routes without an org parameter pass
+    straight through, so it reads the bearer token itself instead of declaring
+    one, which would mark every route as authenticated.
+    """
+    org_id = next(
+        (request.path_params[p] for p in ORG_PATH_PARAMS if p in request.path_params),
+        None,
+    )
+    if org_id is None:
+        return
+
+    credentials = await security(request)
+    user = await get_current_user(credentials)
+    await asyncio.to_thread(check_org_member, user.user_id, org_id)
 
 
 def async_timeout(seconds: int = 300):

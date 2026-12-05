@@ -433,7 +433,7 @@ def test_a_study_in_an_org_you_are_not_in_is_404(org, study):
     res = _get(other_org)
 
     assert res.status_code == 404
-    assert "Study not found" in res.json()["detail"]
+    assert "Organization not found" in res.json()["detail"]
 
 
 def test_a_malformed_org_id_is_404_not_500(org, study):

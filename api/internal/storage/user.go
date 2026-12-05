@@ -86,3 +86,23 @@ func (r *UserRepository) GetUserOrgIDs(
 
 	return orgs, nil
 }
+
+// IsOrgMember reports whether userID is a member of orgID. orgID must already
+// be a valid UUID: orgs_lookup.org_id is a UUID column, and a malformed value
+// is a driver error rather than a false.
+func (r *UserRepository) IsOrgMember(
+	ctx context.Context,
+	userID, orgID string,
+) (bool, error) {
+	q := `
+		SELECT EXISTS (
+			SELECT 1 FROM orgs_lookup
+			WHERE user_id = $1 AND org_id = $2
+		);
+		`
+	var ok bool
+	if err := r.db.QueryRowContext(ctx, q, userID, orgID).Scan(&ok); err != nil {
+		return false, fmt.Errorf("error checking org membership: %v", err)
+	}
+	return ok, nil
+}

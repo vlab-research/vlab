@@ -16,6 +16,7 @@ import (
 	"github.com/vlab-research/vlab/api/internal/server/handler/studyconf"
 	"github.com/vlab-research/vlab/api/internal/server/handler/users"
 	"github.com/vlab-research/vlab/api/internal/server/middleware/auth"
+	"github.com/vlab-research/vlab/api/internal/server/middleware/orgmember"
 	"github.com/vlab-research/vlab/api/internal/storage"
 )
 
@@ -67,15 +68,19 @@ func (s *Server) GetRouter() {
 	// API for Health Check
 	r.GET("/health", health.CheckHandler(s.Repos, s.Cfg.Auth0.Domain))
 
+	// Every route under /:org goes through this group so that none can be
+	// registered without the membership check.
+	org := r.Group("/:org", s.AuthMiddleware, orgmember.RequireOrgMembership(s.Repos.User))
+
 	//APIS used for the studies resource
-	r.GET("/:org/studies/:slug", s.AuthMiddleware, studies.ReadHandler(s.Repos))
-	r.GET("/:org/studies", s.AuthMiddleware, studies.ListHandler(s.Repos))
-	r.POST("/:org/studies", s.AuthMiddleware, studies.CreateHandler(s.Repos))
-	r.GET("/:org/studies/:slug/segments-progress", s.AuthMiddleware, segmentsprogress.ListHandler(s.Repos))
+	org.GET("/studies/:slug", studies.ReadHandler(s.Repos))
+	org.GET("/studies", studies.ListHandler(s.Repos))
+	org.POST("/studies", studies.CreateHandler(s.Repos))
+	org.GET("/studies/:slug/segments-progress", segmentsprogress.ListHandler(s.Repos))
 
 	//APIS for the study configurations resource
-	r.POST("/:org/studies/:slug/conf", s.AuthMiddleware, studyconf.CreateHandler(s.Repos))
-	r.GET("/:org/studies/:slug/conf", s.AuthMiddleware, studyconf.ReadHandler(s.Repos))
+	org.POST("/studies/:slug/conf", studyconf.CreateHandler(s.Repos))
+	org.GET("/studies/:slug/conf", studyconf.ReadHandler(s.Repos))
 
 	//APIS for users
 	r.POST("/users", s.AuthMiddleware, users.GetOrCreateHandler(s.Repos))

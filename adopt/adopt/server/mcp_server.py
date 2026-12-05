@@ -45,6 +45,8 @@ would be a session that half the requests could not find. It also means the
 makes a bare `POST /mcp` from a script work.
 """
 
+import asyncio
+import inspect
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator, Dict, List, Optional
 
@@ -58,7 +60,7 @@ from starlette.routing import Route
 from ..sdk.client import http_error
 from ..sdk.mcp_tools import TOOL_SCOPES, ScopeError, ToolEnv, build_server, use
 from .api_keys import scopes_allow, scopes_for_token
-from .deps import User, get_current_user
+from .deps import User, check_org_member, get_current_user
 
 # The path. One constant, because `api_keys.DELEGATED_PATHS` has to agree with
 # it: if the mount moves and the classification does not, every scoped key
@@ -72,17 +74,28 @@ MCP_PATH = "/mcp"
 
 
 def _wire_errors(fn):
-    """Turn a handler's `HTTPException` into the exception the wire would raise.
+    """Check org membership, then turn a handler's `HTTPException` into the
+    exception the wire would raise.
 
     A tool must not be able to tell which transport it is on. `get_study_id`
     raises `HTTPException(404)` whether it is reached through a route or
     called directly, and a tool that caught `NotFoundError` on one transport and
     `HTTPException` on the other would be two implementations again.
-    """
 
-    async def wrapped(*args, **kwargs):
+    The handlers are called directly, so the app-wide
+    `deps.require_org_membership` never runs for them; every backend method
+    with an `org_id` goes through the same check here instead.
+    """
+    takes_org = "org_id" in inspect.signature(fn).parameters
+
+    async def wrapped(self, *args, **kwargs):
         try:
-            return await fn(*args, **kwargs)
+            if takes_org:
+                bound = inspect.signature(fn).bind(self, *args, **kwargs)
+                await asyncio.to_thread(
+                    check_org_member, self.user.user_id, bound.arguments["org_id"]
+                )
+            return await fn(self, *args, **kwargs)
         except HTTPException as e:
             raise http_error(
                 e.status_code, e.detail, "IN-PROCESS", f"{MCP_PATH}:{fn.__name__}"

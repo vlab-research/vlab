@@ -52,7 +52,6 @@ object, no process-global `FacebookAdsApi.init`.
 import asyncio
 import logging
 import re
-import uuid
 from typing import Annotated, Any, Dict, List, Literal, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
@@ -63,8 +62,8 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 
 from ..facebook.state import get_api
 from .api_keys import require_scope
-from .db import get_facebook_token, list_facebook_credentials, user_in_org
-from .deps import User, async_timeout, get_current_user
+from .db import get_facebook_token, list_facebook_credentials
+from .deps import User, async_timeout, check_org_member, get_current_user
 
 logger = logging.getLogger(__name__)
 
@@ -475,23 +474,13 @@ def paged_get(
 def _check_org(user_id: str, org_id: str) -> None:
     """404 unless the caller is a member of `org_id`.
 
-    Note what this does and does not do. `credentials` are user-scoped (see
-    `db.list_facebook_credentials`), so org membership does not narrow WHICH
-    Meta data is visible — the caller's own token decides that. It is here for
-    consistency with every other route on this service, and so that the org
-    segment cannot be used to probe which orgs exist.
+    `credentials` are user-scoped (see `db.list_facebook_credentials`), so org
+    membership does not narrow WHICH Meta data is visible -- the caller's own
+    token decides that. The app-wide `deps.require_org_membership` already
+    guards these routes; this call keeps the check when the router is mounted
+    on its own, as the tests do.
     """
-    try:
-        # `orgs_lookup.org_id` is UUID, so an unparseable id would otherwise
-        # blow up in the driver as a 500. A malformed org id is definitionally
-        # not an org the caller belongs to, so it gets the same answer as one
-        # they simply are not in — the same reasoning as `studies.py`.
-        uuid.UUID(org_id)
-    except ValueError:
-        raise HTTPException(status_code=404, detail=f"Organization not found: {org_id}")
-
-    if not user_in_org(user_id, org_id):
-        raise HTTPException(status_code=404, detail=f"Organization not found: {org_id}")
+    check_org_member(user_id, org_id)
 
 
 CurrentUser = Annotated[User, Depends(get_current_user)]

@@ -52,7 +52,13 @@ from .api_keys import add_scope_enforcement, router as api_keys_router
 # Re-exported for backwards compatibility: these moved to deps.py so that route
 # modules (studies, api keys, schemas) can depend on authentication without
 # importing server, which imports them — a cycle.
-from .deps import User, async_timeout, get_current_user, security
+from .deps import (
+    User,
+    async_timeout,
+    get_current_user,
+    require_org_membership,
+    security,
+)
 from .mcp_server import lifespan as mcp_lifespan, mount as mount_mcp
 from .meta import router as meta_router
 from .strata_progress import router as strata_progress_router
@@ -84,7 +90,8 @@ from ..responses import create_time_buckets
 # lifespan-free and stays that way. NOTE for tests: a bare `TestClient(app)`
 # does NOT run the lifespan -- only `with TestClient(app) as client` does -- so
 # a test that exercises /mcp has to use the context-manager form.
-app = FastAPI(lifespan=mcp_lifespan)
+# Every route with an org in its path requires the caller to be a member of it.
+app = FastAPI(lifespan=mcp_lifespan, dependencies=[Depends(require_org_membership)])
 
 
 origins = ["*"]
