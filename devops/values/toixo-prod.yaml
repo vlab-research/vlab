@@ -1,4 +1,4 @@
-versionAdopt: &vadopt v0.1.98
+versionAdopt: &vadopt v0.1.99
 
 # Schema migrations. The pre-upgrade hook (devops/helm/templates/migrations.yaml)
 # runs this image's `migrate up` against the DB below before new pods roll.
@@ -46,7 +46,7 @@ services:
     replicaCount: 1
     image:
       repository: ghcr.io/vlab-research/vlab-dashboard-api
-      tag: v0.1.0
+      tag: v0.1.3
       pullPolicy: Always
     resources: {}
     ingress:
