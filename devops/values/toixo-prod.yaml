@@ -15,7 +15,7 @@ db:
   host: gbv-cockroachdb-public   # the shared cluster's public service in vprod
   port: 26257
   name: vlab                     # database within the cluster
-  sslmode: disable
+  sslmode: require
   user: vlab                     # application user with ALL on the vlab database
   passwordSecret:                # Secret holding that user's password
     name: cockroach-users
