@@ -15,10 +15,11 @@ db:
   host: gbv-cockroachdb-public   # the shared cluster's public service in vprod
   port: 26257
   name: vlab                     # database within the cluster
-  sslmode: disable               # cluster runs --insecure
-  # For a future secure cluster: sslmode: require + a secretName whose keys are
-  # ca.crt, client.root.crt, client.root.key (wire the mount in migrations.yaml).
-  # secretName: cockroachdb-root
+  sslmode: disable
+  user: vlab                     # application user with ALL on the vlab database
+  passwordSecret:                # Secret holding that user's password
+    name: cockroach-users
+    key: vlab
 
 env:
   - name: AUTH0_DOMAIN

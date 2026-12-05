@@ -12,7 +12,7 @@
 #
 # Separation of concerns:
 #   what (schema vN)      -> the tagged image (.Values.migrations)
-#   where (host/port/db)  -> .Values.db
+#   where (host/port/db, credentials) -> .Values.db
 #   when (hook wiring)    -> this template, stable
 apiVersion: batch/v1
 kind: Job
@@ -41,14 +41,17 @@ spec:
           # /migrations inside the image.
           image: "{{ .Values.migrations.image }}:{{ .Values.migrations.tag }}"
           imagePullPolicy: Always
+          env:
+            # Referenced as $(DB_PASSWORD) in the args below; Kubernetes expands it
+            # before exec, so the password is never in the chart or the Job spec.
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.db.passwordSecret.name }}
+                  key: {{ .Values.db.passwordSecret.key }}
           args:
             - -path
             - /migrations
             - -database
-            # The vlab release borrows the gbv release's CockroachDB cluster,
-            # which runs --insecure; hence root@ with no password and
-            # sslmode=disable. For a future secure cluster, set db.sslmode=require
-            # and mount db.secretName (ca.crt / client.root.crt / client.root.key)
-            # plus the matching sslrootcert=… query params here.
-            - "cockroach://root@{{ .Values.db.host }}:{{ .Values.db.port }}/{{ .Values.db.name }}?sslmode={{ .Values.db.sslmode }}"
+            - "cockroach://{{ .Values.db.user }}:$(DB_PASSWORD)@{{ .Values.db.host }}:{{ .Values.db.port }}/{{ .Values.db.name }}?sslmode={{ .Values.db.sslmode }}"
             - up

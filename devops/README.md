@@ -47,3 +47,21 @@ should delete the seeds.
 
 [1]: https://www.cockroachlabs.com/docs/
 [2]: https://github.com/golang-migrate/migrate
+
+### Applying migrations on deploy
+
+`helm upgrade` applies any pending schema migrations automatically. The
+pre-upgrade hook (`devops/helm/templates/migrations.yaml`, Job
+`vlab-apply-migrations`) runs `migrate up` from the `vlab-migrations` image
+before new pods roll, and aborts the upgrade if a migration fails. Bump
+`migrations.tag` in `devops/values/<env>.yaml` together with the app tags.
+
+#### Secure-mode credentials
+
+CockroachDB requires a client certificate for `root`, so the hook does not use
+it. It connects as the `vlab` user (ALL on database `vlab`) with the password
+read from the `cockroach-users` Secret, key `vlab`, into the `DB_PASSWORD` env
+var. The target is set by `db.user` and `db.passwordSecret.{name,key}` in the
+values file. To check connectivity without changing schema, run a one-off pod
+with the same image, env and URL and the `version` command in place of `up`.
+
