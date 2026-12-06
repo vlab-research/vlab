@@ -55,6 +55,15 @@ names. Both hosts are declared in
 otherwise. An API key is accepted on every route there (subject to its scopes)
 and on no route on the Go service.
 
+The Go service's connected-accounts plane (`/accounts`, `/facebook/token`)
+returns no secret material at all and rejects the `api_key`, `api_token`
+or `api_token_revoked` entities outright — API keys are minted, listed and
+revoked only on the Python service (`/users/api-key`, `/users/api-keys/…`).
+Error bodies from the accounts routes are a single shape,
+`{"error": {"message": …, "code": …}}`, and never echo what was submitted.
+See `planning/credentials-and-api-keys.md` for the model and what Phase 1
+will change about keys themselves.
+
 The Go service also registers `POST/GET /:org/studies/:slug/conf`
 (`api/internal/server/server.go:77-78`) with a full set of conf structs in
 `api/internal/types/studyconf.go`. **Those are dead.** The dashboard writes
@@ -74,9 +83,16 @@ Authorization: Bearer <Auth0 access token, or an API key scoped auth:write>
   "expires_in_days": 30 }                         // optional; default 90, max 365
 
 201 { "data": { "name": "hpv-agent", "id": "<jti>", "token": "eyJ…",
-                "scopes": ["studies:write", "optimize:read"],
+                "scopes": ["studies:write", "meta:read"],
                 "expires_at": "2026-10-04T…+00:00" } }
 ```
+
+All of this describes the *current* key. `planning/credentials-and-api-keys.md`
+Phase 1 replaces it with an opaque `vlab_…` token (no PII in the token, stored
+only as SHA-256), makes `scopes` **required** at mint, and collapses the
+two lifetimes to a fixed 365 days — at that deploy every HS256 key minted
+before it stops verifying. Until then, scopes are optional and absent means
+unrestricted.
 
 `adopt/adopt/server/api_keys.py` (`create_api_key`); minting in
 `generate_api_token` (`adopt/adopt/server/auth.py`). `name`, `id` and `token`

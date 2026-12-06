@@ -2,9 +2,11 @@ package accounts
 
 import (
 	"encoding/json"
-	"io/ioutil"
+	"io"
 	"net/http"
+
 	"github.com/gin-gonic/gin"
+	"github.com/vlab-research/vlab/api/internal/helpers"
 	"github.com/vlab-research/vlab/api/internal/server/middleware/auth"
 	"github.com/vlab-research/vlab/api/internal/storage"
 	"github.com/vlab-research/vlab/api/internal/types"
@@ -14,15 +16,15 @@ import (
 // Name and authType are required in the body of the request due to the interface of the account resource
 func DeleteHandler(r storage.Repositories) gin.HandlerFunc {
 	return func(ctx *gin.Context) {
-		b, err := ioutil.ReadAll(ctx.Request.Body)
+		b, err := io.ReadAll(ctx.Request.Body)
 		if err != nil {
-			ctx.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			helpers.RespondError(ctx, http.StatusBadRequest, "invalid_request", "The request body could not be read")
 			return
 		}
 		var a types.Account
 		err = json.Unmarshal(b, &a)
 		if err != nil {
-			ctx.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			helpers.RespondError(ctx, http.StatusBadRequest, "invalid_request", "The request body is not a valid account")
 			return
 		}
 		uid := auth.GetUserIdFrom(ctx)
@@ -30,14 +32,16 @@ func DeleteHandler(r storage.Repositories) gin.HandlerFunc {
 
 		err = r.Account.Delete(ctx, a)
 		if err != nil {
-			var status int
 			switch err {
 			case types.ErrAccountDoesNotExist:
-				status = http.StatusNotFound
+				helpers.RespondError(ctx, http.StatusNotFound, "not_found", err.Error())
+			case types.ErrAccountStillReferenced:
+				helpers.RespondError(ctx, http.StatusConflict, "account_in_use", err.Error())
+			case types.ErrAccountSaveFailed:
+				helpers.RespondError(ctx, http.StatusInternalServerError, "internal_error", err.Error())
 			default:
-				status = http.StatusBadRequest
+				helpers.RespondError(ctx, http.StatusInternalServerError, "internal_error", types.ErrAccountSaveFailed.Error())
 			}
-			ctx.JSON(status, gin.H{"error": err.Error()})
 			return
 		}
 		ctx.Status(http.StatusNoContent)

@@ -18,7 +18,7 @@ export interface Account {
 
 export interface ConnectedAccount {
   createdAt: number;
-  credentials: object;
+  credentials?: object;
 }
 
 export interface TypeformAccount extends ConnectedAccount {
@@ -51,3 +51,14 @@ export interface FacebookAccount extends ConnectedAccount {
     token: string;
   };
 }
+
+// The accounts API never returns stored secrets, so edit forms render their
+// fields from this list instead of from anything in the response.
+export const ACCOUNT_CREDENTIAL_FIELDS: Record<string, string[]> = {
+  typeform: ['key'],
+  fly: ['api_key'],
+  alchemer: ['api_token', 'api_token_secret'],
+  qualtrics: ['api_key'],
+  facebook: [], // connected through the OAuth redirect, not a form
+  api_key: [], // minted by the adopt service; never stored as an account
+};

@@ -206,6 +206,6 @@ func CreateAccounts(t *testing.T, a types.Account, created time.Time) error {
 	}
 	r := GetRepositories()
 	q := "INSERT INTO credentials (user_id, entity, key, details, created) VALUES ($1, $2, $3, $4, $5)"
-	_, err = r.Db.Exec(q, a.UserID, a.Name, a.AuthType, c, created)
+	_, err = r.Db.Exec(q, a.UserID, a.AuthType, a.Name, c, created)
 	return err
 }

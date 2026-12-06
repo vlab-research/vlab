@@ -3,10 +3,12 @@ import { useLocation } from 'react-router-dom';
 import ErrorPlaceholder from '../../components/ErrorPlaceholder';
 import PageLayout from '../../components/PageLayout';
 import CreateAccountModal from './components/modal/CreateAccountModal';
+import RevealApiKeyModal from './components/modal/RevealApiKeyModal';
 import NewAccountButton from './components/accounts/NewAccountButton';
 import AccountList, {
   AccountListSkeleton,
 } from './components/accounts/AccountList';
+import { Notyf } from 'notyf';
 import useAccounts from './hooks/useAccounts';
 import useCreateAccount from './hooks/useCreateAccount';
 import useCreateFacebookAccount from './hooks/useCreateFacebookAccount';
@@ -41,6 +43,7 @@ type PageContentProps = {
 
 const PageContent: React.FC<PageContentProps> = ({ open, setOpen }) => {
   const { search } = useLocation();
+  const [mintedKey, setMintedKey] = useState<string | null>(null);
 
   const { query, queryKey, queryClient, accounts, errorMessage } = useAccounts();
   const { generateApiKey } = useAuthenticatedApi();
@@ -76,10 +79,21 @@ const PageContent: React.FC<PageContentProps> = ({ open, setOpen }) => {
       return facebookHandler()
     }
 
+    // API keys are minted by the adopt service and shown exactly once.
+    // The token is never stored as a connected account.
     if (account.authType === 'api_key') {
-      const res = await generateApiKey({ name: account.name })
-      const { token, id } = res.data
-      account.connectedAccount = { createdAt: 0, credentials: { token, id } }
+      try {
+        const res = await generateApiKey({ name: account.name });
+        setMintedKey(res.data.token);
+        setOpen(false);
+      } catch (error: any) {
+        new Notyf().error({
+          message: `${error.message}`,
+          background: 'rgb(251 113 133)',
+          dismissible: true,
+        });
+      }
+      return;
     }
 
     const validatedCredentials = JSON.parse(
@@ -117,6 +131,13 @@ const PageContent: React.FC<PageContentProps> = ({ open, setOpen }) => {
         open={open}
         setOpen={setOpen}
         handleModal={createOrUpdateAccount}
+      />
+      <RevealApiKeyModal
+        token={mintedKey}
+        onClose={() => {
+          setMintedKey(null);
+          queryClient.invalidateQueries({ queryKey: [queryKey] });
+        }}
       />
       <AccountList
         accounts={accounts}

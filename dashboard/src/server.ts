@@ -93,15 +93,13 @@ export const makeServer = ({ environment = 'development' } = {}) => {
         }
       );
 
+      // The accounts API returns no secret material, and neither does the mock.
       const connectedAccounts = [
         {
           name: 'fly',
           authType: 'fly',
           connectedAccount: {
             createdAt: today,
-            credentials: {
-              api_key: 'super_secret',
-            },
           },
         },
         {
@@ -109,9 +107,6 @@ export const makeServer = ({ environment = 'development' } = {}) => {
           authType: 'typeform',
           connectedAccount: {
             createdAt: yesterday,
-            credentials: {
-              key: '1233foobar',
-            },
           },
         },
       ];

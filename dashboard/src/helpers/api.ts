@@ -632,7 +632,13 @@ const getErrorMessageFor = async (
     return "There was an error with the data submitted. Please check your information and try again or contact your administrator"
   }
 
-  return responseBody.error || responseBody.detail || defaultErrorMessage;
+  // The Go api answers with {error: {message, code}}; adopt with {detail: …}.
+  return (
+    responseBody.error?.message ||
+    (typeof responseBody.error === 'string' ? responseBody.error : '') ||
+    responseBody.detail ||
+    defaultErrorMessage
+  );
 };
 
 export const fetchCurrentData = ({

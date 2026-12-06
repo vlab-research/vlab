@@ -24,8 +24,14 @@ type AccountRepository interface {
 	List(ctx context.Context, offset, limit int, userID, accType string) ([]Account, error)
 }
 
-var ErrAccountAlreadyExists = errors.New("Account already exists")
+var ErrAccountAlreadyExists = errors.New("An account with this name already exists")
 var ErrAccountDoesNotExist = errors.New("Account not found")
+
+// A study's row-level FK (credentials_key_exists) still points at this row.
+var ErrAccountStillReferenced = errors.New("This account is still used by one or more studies")
+
+// Any other database failure; the driver detail never leaves the storage layer.
+var ErrAccountSaveFailed = errors.New("The account could not be saved")
 
 type Account struct {
 	UserID   string      `json:"userId"`

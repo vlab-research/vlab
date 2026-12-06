@@ -38,7 +38,7 @@ const Credential: React.FC<CredentialProps> = ({
             : 'focus:ring-indigo-500 focus:border-indigo-500 border-gray-300'
         )}
         data-testid={`account-input-${name}-${index}`}
-        placeholder={value ? value : `Enter your ${name.replace(/_/g, ' ')}`}
+        placeholder={`Enter your ${name.replace(/_/g, ' ')}`}
         onChange={handleChange}
         value={value}
         required={isDirty ? true : false}
