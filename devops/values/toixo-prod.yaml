@@ -15,11 +15,17 @@ db:
   host: gbv-cockroachdb-public   # the shared cluster's public service in vprod
   port: 26257
   name: vlab                     # database within the cluster
-  sslmode: disable
+  # verify-full, not disable: the secure cluster rejects password auth over
+  # plaintext connections. The CA below is the one the gbv-created
+  # statefulset's nodes present.
+  sslmode: verify-full
   user: vlab                     # application user with ALL on the vlab database
   passwordSecret:                # Secret holding that user's password
     name: cockroach-users
     key: vlab
+  caSecret:                      # Secret holding the cluster CA, mounted for sslrootcert
+    name: gbv-cockroachdb-ca-secret
+    key: ca.crt
 
 env:
   - name: AUTH0_DOMAIN
@@ -157,6 +163,13 @@ cronjobs:
     args:
       - python
       - malaria_audience.py
+    # Must finish well inside its 4-hour period: concurrencyPolicy: Forbid
+    # parks every later schedule until this job exits, so a wedged run
+    # without a deadline stops every study's audience refresh. An audience
+    # update is a full replace recomputed each run, so whatever the run
+    # can't finish within the deadline is simply redone by the next one.
+    activeDeadlineSeconds: 3600
+    backoffLimit: 1
   - name: adopt-heal-reports
     schedule: "0 5 * * *"
     image:
