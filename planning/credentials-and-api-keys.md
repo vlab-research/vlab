@@ -1,13 +1,19 @@
 # Credentials & API keys: end state and migration plan
 
-Status: **Phase 0 IMPLEMENTED** (branch `fix/migration-hook-secure-crdb`,
-2026-12-06) — all six Phase 0 items shipped: redacted `GET /accounts`,
-api_key/api_token write rejection, replace-style edit, one error shape
+Status: **Phases 0 and 1 IMPLEMENTED** (branch `fix/migration-hook-secure-crdb`,
+2026-12-06). Phase 0 shipped the redacted `GET /accounts`, api_key/api_token
+write rejection, replace-style edit, one error shape
 (`{error:{message,code}}` with a clean 409 on FK-referenced deletes), client
-hygiene (reveal-once modal for minted keys, no secret prefill, lockfile mock
-without secrets), doc corrections, and the facebook seed shape. Phases 1-4
-remain **PLAN — nothing implemented**. Modeled on fly's plan of the same
-name (`fly:planning/credentials-and-api-keys.md`, branch
+hygiene (reveal-once modal, no secret prefill, lockfile mock without secrets),
+doc corrections, and the facebook seed shape. Phase 1 shipped api_keys v2 —
+the `api_keys` + `credential_events` tables (migration
+`20261206000001_api_keys`), the opaque `vlab_` token with SHA-256 storage and
+constant-time compare, the five `/users/api-keys` routes, `last_used_at`,
+the audit trail, the Access page in the dashboard, the MCP/SDK/CLI retarget,
+and the clean break (HS256 path, `API_KEY_SECRET`, legacy tombstones and the
+v1 routes are gone; every pre-cutover key 401s and must be re-minted).
+Phases 2-4 remain **PLAN — nothing implemented**. Modeled on fly's plan of
+the same name (`fly:planning/credentials-and-api-keys.md`, branch
 `feature/credentials-phase0`, 2026-12-06, plus its decided UI
 `fly:planning/api-key-ui-designs.md` Option C), but rewritten against
 vlab's own audit — the two systems agree on the destination and differ in

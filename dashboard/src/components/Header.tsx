@@ -47,7 +47,7 @@ const Navbar = () => {
       })?.isExact,
     },
     {
-      name: 'Connected Accounts',
+      name: 'Access',
       href: '/accounts',
       current: matchPath(pathname, {
         path: '/accounts',

@@ -41,7 +41,7 @@ os.environ["API_KEY_SECRET"] = "api-key-secret"
 from ..authoring.test_validate import valid_study  # noqa: E402
 from . import api_keys as ak  # noqa: E402
 from . import validate as validate_module  # noqa: E402
-from .auth import DifferentAuthError, generate_api_token  # noqa: E402
+from .auth import DifferentAuthError  # noqa: E402
 
 USER = "test|validate"
 OTHER_USER = "test|validate-other"
@@ -116,7 +116,10 @@ def _write_confs(study_id: str, sections: dict) -> None:
 
 
 def _key(user_id: str = USER, scopes: Optional[List[str]] = None, name: str = "k"):
-    token, _ = generate_api_token(user_id=user_id, name=name, scopes=scopes)
+    # v2 keys always carry explicit scopes; None (the v1 "unrestricted") is "*".
+    token, _ = ak.issue_api_key(
+        user_id=user_id, name=name, scopes=scopes if scopes is not None else ["*"]
+    )
     return {"Authorization": f"Bearer {token}"}
 
 

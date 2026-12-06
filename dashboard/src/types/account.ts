@@ -60,5 +60,20 @@ export const ACCOUNT_CREDENTIAL_FIELDS: Record<string, string[]> = {
   alchemer: ['api_token', 'api_token_secret'],
   qualtrics: ['api_key'],
   facebook: [], // connected through the OAuth redirect, not a form
-  api_key: [], // minted by the adopt service; never stored as an account
 };
+
+// A researcher API key, as listing it returns it: only public facts. The
+// secret exists once, in the mint/rotate response, and is never here.
+export interface ApiKeyInfo {
+  id: string; // public id, same handle the rotate/revoke routes address
+  name: string;
+  scopes: string[]; // full access is an explicit '*', never implied
+  created: string | null;
+  expires_at: string | null; // fixed at mint + 365 days
+  expired: boolean;
+  revoked: boolean;
+  last_used_at: string | null;
+  revoked_at: string | null;
+}
+
+export interface ApiKeysApiResponse extends ApiResponse<{ keys: ApiKeyInfo[] }> {}

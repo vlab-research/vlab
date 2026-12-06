@@ -3,18 +3,30 @@ import { useLocation } from 'react-router-dom';
 import ErrorPlaceholder from '../../components/ErrorPlaceholder';
 import PageLayout from '../../components/PageLayout';
 import CreateAccountModal from './components/modal/CreateAccountModal';
+import CreateApiKeyModal from './components/modal/CreateApiKeyModal';
 import RevealApiKeyModal from './components/modal/RevealApiKeyModal';
 import NewAccountButton from './components/accounts/NewAccountButton';
+import ApiKeysCard from './components/keys/ApiKeysCard';
 import AccountList, {
   AccountListSkeleton,
 } from './components/accounts/AccountList';
 import { Notyf } from 'notyf';
 import useAccounts from './hooks/useAccounts';
+import useApiKeys from './hooks/useApiKeys';
 import useCreateAccount from './hooks/useCreateAccount';
 import useCreateFacebookAccount from './hooks/useCreateFacebookAccount';
 import useDeleteAccount from './hooks/useDeleteAccount';
-import { Account } from '../../types/account';
+import { Account, ApiKeyInfo } from '../../types/account';
 import useAuthenticatedApi from '../../hooks/useAuthenticatedApi';
+
+
+const notifyError = (message: string) => {
+  new Notyf().error({
+    message: `${message}`,
+    background: 'rgb(251 113 133)',
+    dismissible: true,
+  });
+};
 
 
 const AcccountsPage: React.FC<any> = () => {
@@ -22,7 +34,7 @@ const AcccountsPage: React.FC<any> = () => {
 
   return (
     <PageLayout
-      title={'Connected Accounts'}
+      title={'Access'}
       topRightElements={
         <NewAccountButton
           open={open}
@@ -43,10 +55,21 @@ type PageContentProps = {
 
 const PageContent: React.FC<PageContentProps> = ({ open, setOpen }) => {
   const { search } = useLocation();
+  // The freshly minted or rotated secret. Shown exactly once, in the reveal
+  // modal, and never stored anywhere by the dashboard.
   const [mintedKey, setMintedKey] = useState<string | null>(null);
+  const [createKeyOpen, setCreateKeyOpen] = useState(false);
 
   const { query, queryKey, queryClient, accounts, errorMessage } = useAccounts();
-  const { generateApiKey } = useAuthenticatedApi();
+  const {
+    query: keysQuery,
+    queryKey: keysQueryKey,
+    queryClient: keysQueryClient,
+    keys,
+    errorMessage: keysErrorMessage,
+  } = useApiKeys();
+
+  const { generateApiKey, rotateApiKey, revokeApiKey } = useAuthenticatedApi();
 
   const onSettled = () => {
     queryClient.invalidateQueries({ queryKey: [queryKey] })
@@ -56,6 +79,10 @@ const PageContent: React.FC<PageContentProps> = ({ open, setOpen }) => {
   const { isCreating, createAccount } = useCreateAccount(onSettled);
   const { isDeleting, deleteAccount } = useDeleteAccount(onSettled);
   const { isCreating: facebookCreating, createFacebookAccount } = useCreateFacebookAccount(onSettled);
+
+  const invalidateKeys = () => {
+    keysQueryClient.invalidateQueries({ queryKey: [keysQueryKey] });
+  };
 
   useEffect(() => {
     const values = new URLSearchParams(search.substring(search.indexOf('?')));
@@ -79,23 +106,6 @@ const PageContent: React.FC<PageContentProps> = ({ open, setOpen }) => {
       return facebookHandler()
     }
 
-    // API keys are minted by the adopt service and shown exactly once.
-    // The token is never stored as a connected account.
-    if (account.authType === 'api_key') {
-      try {
-        const res = await generateApiKey({ name: account.name });
-        setMintedKey(res.data.token);
-        setOpen(false);
-      } catch (error: any) {
-        new Notyf().error({
-          message: `${error.message}`,
-          background: 'rgb(251 113 133)',
-          dismissible: true,
-        });
-      }
-      return;
-    }
-
     const validatedCredentials = JSON.parse(
       JSON.stringify(account?.connectedAccount?.credentials),
       (_, value) => value ?? value
@@ -109,12 +119,48 @@ const PageContent: React.FC<PageContentProps> = ({ open, setOpen }) => {
         credentials: validatedCredentials,
       },
     });
-  }
+  };
 
+  const handleCreateKey = async (name: string, scopes: string[]) => {
+    try {
+      const res = await generateApiKey({ name, scopes });
+      setMintedKey(res.data.token);
+    } catch (error: any) {
+      notifyError(error.message);
+    }
+  };
 
-  if (query.isLoading || isCreating || isDeleting || facebookCreating) {
-    return <AccountListSkeleton number={accounts.length} />;
-  }
+  const handleRotateKey = async (key: ApiKeyInfo) => {
+    try {
+      const res = await rotateApiKey({ id: key.id });
+      invalidateKeys();
+      setMintedKey(res.data.token);
+    } catch (error: any) {
+      notifyError(error.message);
+    }
+  };
+
+  const handleRevokeKey = async (key: ApiKeyInfo) => {
+    const confirmed = window.confirm(
+      `Revoke the API key "${key.name}"? It stops working within 30 seconds. ` +
+        'This cannot be undone.'
+    );
+    if (!confirmed) return;
+
+    try {
+      await revokeApiKey({ id: key.id });
+      invalidateKeys();
+    } catch (error: any) {
+      notifyError(error.message);
+    }
+  };
+
+  const isLoading =
+    query.isLoading ||
+    keysQuery.isLoading ||
+    isCreating ||
+    isDeleting ||
+    facebookCreating;
 
   if (query.isError) {
     return (
@@ -127,23 +173,44 @@ const PageContent: React.FC<PageContentProps> = ({ open, setOpen }) => {
 
   return (
     <>
+      <ApiKeysCard
+        keys={keys}
+        isLoading={keysQuery.isLoading}
+        isError={keysQuery.isError}
+        errorMessage={keysErrorMessage}
+        onRefetch={keysQuery.refetch}
+        onCreate={() => setCreateKeyOpen(true)}
+        onRotate={handleRotateKey}
+        onRevoke={handleRevokeKey}
+      />
+
+      {isLoading ? (
+        <AccountListSkeleton number={accounts.length} />
+      ) : (
+        <AccountList
+          accounts={accounts}
+          deleteAccount={deleteAccount}
+          updateAccount={createOrUpdateAccount}
+        ></AccountList>
+      )}
+
       <CreateAccountModal
         open={open}
         setOpen={setOpen}
         handleModal={createOrUpdateAccount}
       />
+      <CreateApiKeyModal
+        open={createKeyOpen}
+        setOpen={setCreateKeyOpen}
+        onCreate={handleCreateKey}
+      />
       <RevealApiKeyModal
         token={mintedKey}
         onClose={() => {
           setMintedKey(null);
-          queryClient.invalidateQueries({ queryKey: [queryKey] });
+          invalidateKeys();
         }}
       />
-      <AccountList
-        accounts={accounts}
-        deleteAccount={deleteAccount}
-        updateAccount={createOrUpdateAccount}
-      ></AccountList>
     </>
   );
 };

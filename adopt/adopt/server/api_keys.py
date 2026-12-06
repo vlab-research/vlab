@@ -1,94 +1,75 @@
-"""API-key minting, listing, revocation and scope enforcement.
+"""API-key minting, verification, scopes and management routes.
 
-Phase 0 of `planning/agent-study-authoring.md` §8. The point of all of this is
-that handing an API key to an agent should not be handing over the account
-permanently.
+Implements api_keys v2 (`planning/credentials-and-api-keys.md` §1.4, §4 Phase 1).
+The point of all of it is that handing an API key to an agent should not be
+handing over the account permanently.
 
 THE MODEL
 ---------
 
-A vlab API key is an HS256 JWT *plus* a `credentials` row. The token itself is
-never stored (we only ever hold its `jti`), so the row is the only revocable
-thing, and validity is **positive**: a key is live iff its row is live. That is
-deliberately not a denylist of dead tokens — a denylist has to be complete to be
-correct, and grows forever.
+A vlab API key is an opaque `vlab_<public id>_<secret>` token plus a row in the
+`api_keys` table. The secret is stored only as SHA-256, so the token exists
+exactly once, at mint; the public id is the handle the UI displays and that
+rotate/revoke address, and it is not itself secret. Validity is **positive**:
+a key is live iff its row is live (not revoked, not expired).
 
-The `jti` claim is what ties a token to its row. That is the whole reason the
-lookup is keyed on `jti` and not on the token's name: delete a key called
-"agent" and mint a new one with the same name, and the old token must stay dead.
-Keying on the name would resurrect it.
+No PII crosses the wire inside the token and nothing is signed — the token is a
+random capability, not an assertion. A v2 key's claims live entirely in its
+row, which is why narrowing a key takes effect without reissuing it.
 
-THREE KINDS OF TOKEN reach this code
-------------------------------------
+Tokens are looked up by public id, which uniquely identifies one row ever;
+rotating keeps row and public id and replaces only the secret.
 
-1. **v2 keys** — minted after `20260904000000_api_token_hardening`. They carry
-   `https://vlab.digital/token-version: 2`, an `exp`, and a `jti` with a row
-   behind it. Row required, expiry enforced, scopes honoured.
+ONE KIND OF KEY REACHES THIS CODE
+---------------------------------
 
-2. **legacy keys** — minted before it. This is where vlab diverges from the fly
-   precedent (`fly:899443fe`) in a way that matters. vlab never persisted
-   *anything* for an API key: `generate_api_token` minted a `jti`, put it in the
-   token and threw it away — that is what the
-   `# TODO: check payload ("id") against blacklist / whitelist` in `auth.py` was
-   marking. So (a) there is nothing to backfill, the jtis in the wild are
-   unrecoverable, and (b) **"has a jti" cannot be the discriminator** between
-   hardened and legacy, because every vlab key ever minted has one. An explicit
-   version claim is the discriminator instead.
+Anything minted before the v2 cutover (HS256 JWTs on a shared secret, jti
+rows in `credentials`, name tombstones) is gone: the migration deleted the
+rows and the verifier deleted the acceptance path in the same release. There
+is deliberately no legacy fallback, so an old key is a 401, not a hazard.
+`vlab_` prefix or nothing.
 
-   A legacy key is therefore accepted with no row at all — exactly today's
-   behaviour, nobody's key breaks — unless a *tombstone* row denies it by name.
-   That tombstone is a denylist, with a denylist's weaknesses, and it exists
-   only because the alternative for a leaked pre-migration key is "nothing you
-   can do". See `legacy_key_revoked` for what it can and cannot promise.
-
-3. **Auth0 RS256 tokens** — the dashboard. Never touched by any of this; they
-   have no scopes claim and so are unrestricted, which is what a human session
-   in the dashboard already is.
+Auth0 RS256 tokens — the dashboard — are verified by `auth.py` before any of
+this and carry no scopes, which is what a human session already is.
 
 REVOCATION LATENCY
 ------------------
 
 Row lookups are cached in-process for `CACHE_TTL_SECONDS` (30s), **including
-negative results**. Negative caching is the point: replaying random jtis must
-not turn into one database read per request. The cost is that revocation is
-"dead within 30 seconds", not instant — the revoking replica evicts its own
-entry immediately, every other replica waits out the TTL. Short enough that a
-leaked key is dead in well under a minute; long enough that a busy agent is not
-a database round trip per request.
+negative results**. Negative caching is the point: replaying random public
+ids must not turn into one database read per request. The cost is that
+revocation (and rotation) is "dead within 30 seconds", not instant — the
+revoking replica evicts its own entry immediately, every other replica waits
+out the TTL. Short enough that a leaked key is dead in well under a minute;
+long enough that a busy agent is not a database round trip per request.
 
 SCOPES
 ------
 
-`<resource>:<action>`, `write` implies `read`, and **an absent scopes claim
-means unrestricted**. That last rule is what stops every existing key (and every
-dashboard session) from breaking the day this ships; it is not an oversight.
+`<resource>:<action>`, `write` implies `read`. A v2 key always carries an
+explicit scope list — absent never means full, full is an explicit `*` — so
+`None` (absent) scopes now occurs only for Auth0 dashboard sessions.
 """
 
+import hashlib
+import hmac
 import logging
+import os
+import re
+import secrets
 import threading
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Any, Dict, List, Optional, Sequence
 
-import orjson
 import psycopg
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials
-from jose import jwt
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 from ..db import execute, query
-from .auth import (
-    API_TOKEN_TTL_DAYS,
-    MAX_API_TOKEN_TTL_DAYS,
-    NAME_CLAIM,
-    SCOPES_CLAIM,
-    TOKEN_VERSION,
-    VERSION_CLAIM,
-    AuthError,
-    generate_api_token,
-)
+from .auth import AuthError
 from .db import db_cnf
 from .deps import User, get_current_user, security
 
@@ -98,19 +79,67 @@ router = APIRouter()
 
 
 # --------------------------------------------------------------------------
-# Row shape
+# Token format
 # --------------------------------------------------------------------------
 
-# `credentials` carries UNIQUE(user_id, entity, key), so `key` = the token name
-# gives us one live key per (user, name) for free — and, because revocation is a
-# row DELETE rather than a soft-delete flag, revoking a key frees its name for
-# reuse. A soft-delete flag would have meant you could revoke "mcp-agent" and
-# then never create another key called "mcp-agent" again.
-API_TOKEN_ENTITY = "api_token"
+TOKEN_PREFIX = "vlab_"
 
-# Tombstones for kind-2 (legacy) tokens, which have no row of their own to
-# delete. Separate entity so it cannot collide with a live key of the same name.
-REVOKED_ENTITY = "api_token_revoked"
+# The public id is 8 base62 chars and is NOT secret: it is the handle the UI
+# shows and the routes address. The secret carries the actual entropy: 32
+# random bytes rendered as 44 base62 chars (62^44 > 2^256, so the mapping is
+# lossless), which is why comparing a plain SHA-256 is proportionate — a slow
+# hash is for low-entropy secrets, not for 256-bit ones.
+PUBLIC_ID_LENGTH = 8
+SECRET_LENGTH = 44
+_BASE62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
+_TOKEN_RE = re.compile(
+    rf"^{TOKEN_PREFIX}([{_BASE62}]{{{PUBLIC_ID_LENGTH}}})"
+    rf"_([{_BASE62}]{{{SECRET_LENGTH}}})$"
+)
+
+
+def parse_api_key_token(token: str) -> tuple[str, str]:
+    """Split a bearer into (public_id, secret), or raise ValueError.
+
+    Strict on purpose: one shape, one grammar. Anything that does not match
+    is not one of ours and must never be looked up.
+    """
+    match = _TOKEN_RE.match(token)
+    if not match:
+        raise ValueError("not a vlab API key token")
+    return match.group(1), match.group(2)
+
+
+def _random_base62(length: int) -> str:
+    return "".join(secrets.choice(_BASE62) for _ in range(length))
+
+
+def _random_secret() -> str:
+    # 32 bytes of os.urandom as one big integer, emitted digit by digit in
+    # base62. The leading digits are slightly less uniform than the trailing
+    # ones and nobody will ever care: 44 digits hold more than the 256 bits
+    # coming in, so the whole domain maps without rejection sampling.
+    value = int.from_bytes(os.urandom(32), "big")
+    digits = []
+    for _ in range(SECRET_LENGTH):
+        value, remainder = divmod(value, 62)
+        digits.append(_BASE62[remainder])
+    return "".join(reversed(digits))
+
+
+def hash_secret(secret: str) -> bytes:
+    return hashlib.sha256(secret.encode("utf-8")).digest()
+
+
+# 365 days, the only lifetime. There is deliberately no per-key TTL knob: a
+# key that should not live a year gets rotated or revoked, not given a
+# shorter leash. The `expires_in_days` field the v1 mint accepted is gone.
+API_KEY_TTL_DAYS = 365
+
+# last_used_at is written at most this often per key, fire-and-forget, so a
+# hot key is not a database write per request.
+LAST_USED_WRITE_INTERVAL = timedelta(hours=1)
 
 
 # --------------------------------------------------------------------------
@@ -216,7 +245,8 @@ def scope_grants(granted: str, required: str) -> bool:
 
 
 def scopes_allow(scopes: Optional[Sequence[str]], required: str) -> bool:
-    """`None` (absent claim) is unrestricted. An empty list denies everything."""
+    """`None` means an Auth0 dashboard session: unrestricted. An empty list
+    denies everything. A v2 key always carries a real list."""
     if scopes is None:
         return True
     return any(scope_grants(g, required) for g in scopes)
@@ -245,7 +275,7 @@ def required_scope(method: str, path: str) -> Optional[str]:
     if not segments:
         return None
 
-    # /users/api-key, /users/api-keys/...
+    # /users/api-keys and everything under them
     if segments[0] == "users":
         return f"auth:{action}"
 
@@ -259,9 +289,9 @@ def required_scope(method: str, path: str) -> Optional[str]:
     # the fact, the scope set every already-issued key needs to complete the
     # runbook.
     #
-    # Matched EXACTLY, unlike the `users` and `meta` branches which claim their
-    # whole subtree. `/orgs/{id}/members` is a route someone might plausibly
-    # add, it would not be a `studies` thing, and returning None for it (=>
+    # Matched EXACTLY, unlike the `users` branch which claims its whole subtree.
+    # `/orgs/{id}/members` is a route someone might plausibly add, it would not
+    # be a `studies` thing, and returning None for it (=>
     # denied for scoped keys) is the direction that mistake should point.
     if segments == ["orgs"]:
         return f"studies:{action}"
@@ -335,10 +365,11 @@ def is_authorized(scopes: Optional[Sequence[str]], method: str, path: str) -> bo
 
 
 def normalize_scopes(value: Any) -> Optional[List[str]]:
-    """None -> unrestricted. Anything unrecognisable -> [] (deny everything).
+    """None -> unrestricted (an Auth0 session, never a v2 key). Anything
+    unrecognisable -> [] (deny everything).
 
-    Falling back to unrestricted on a malformed claim would make a corrupted
-    token more powerful than a well-formed one.
+    Falling back to unrestricted on a malformed value would make a corrupted
+    row more powerful than a well-formed one.
     """
     if value is None:
         return None
@@ -350,35 +381,32 @@ def normalize_scopes(value: Any) -> Optional[List[str]]:
 
 
 def can_grant_scopes(
-    caller_scopes: Optional[Sequence[str]], requested: Optional[Sequence[str]]
+    caller_scopes: Optional[Sequence[str]], requested: Sequence[str]
 ) -> bool:
     """Attenuation: a key may only mint a key no more powerful than itself.
 
-    A `requested` of None is a request for FULL ACCESS, not for nothing, so it
-    is checked as `*`. Reading it as an empty list instead would let any scoped
-    key mint an unscoped one and make the whole scheme decorative.
+    A `caller_scopes` of None is an Auth0 session, which may grant anything;
+    requested scopes are always an explicit list now, `*` included.
     """
     if caller_scopes is None:
         return True
-    wanted = [ANY] if requested is None else list(requested)
-    return all(scopes_allow(caller_scopes, r) for r in wanted)
+    return all(scopes_allow(caller_scopes, r) for r in requested)
 
 
-def validate_scopes(requested: Optional[Sequence[str]]) -> Optional[List[str]]:
+def validate_scopes(requested: Optional[Sequence[str]]) -> List[str]:
     """Returns the de-duplicated scope list, or raises HTTPException(400).
 
     Unknown scopes are rejected rather than ignored: a `studies:reed` that
     silently denied every request would be indistinguishable from a broken key.
     """
     if requested is None:
-        return None
+        raise HTTPException(status_code=400, detail="scopes are required")
 
     scopes = normalize_scopes(requested)
     if not scopes:
         raise HTTPException(
             status_code=400,
-            detail="scopes must be a non-empty list of strings, or omitted for "
-            "an unrestricted key",
+            detail="scopes must be a non-empty list of strings",
         )
 
     unknown = [s for s in scopes if not is_known_scope(s)]
@@ -408,10 +436,10 @@ CACHE_MAX_ENTRIES = 5000
 class TtlCache:
     """Bounded, TTL'd, negative-caching, thread-safe.
 
-    `get` returns the `miss` sentinel on a miss, so a cached `None` ("this jti
-    is known not to exist") is distinguishable from "not looked up yet". That
+    `get` returns the `miss` sentinel on a miss, so a cached `None` ("this public
+    id is known not to exist") is distinguishable from "not looked up yet". That
     distinction is the whole reason this class exists rather than a dict: an
-    attacker replaying random jtis must not become one database read per
+    attacker replaying random public ids must not become one database read per
     request.
 
     The clock is injectable so expiry is asserted by passing `now` rather than
@@ -469,15 +497,10 @@ def clear_api_key_cache() -> None:
     _cache.clear()
 
 
-def _jti_cache_key(jti: str) -> str:
-    return f"jti:{jti}"
-
-
-def _revoked_cache_key(user_id: str, name: str) -> str:
-    # The user id is IN the key, not just checked after the fact: two users may
-    # each have a legacy key called "agent", and one revoking theirs must not
-    # return a cached "revoked" for the other's.
-    return f"revoked:{user_id}\x00{name}"
+def _cache_key(public_id: str) -> str:
+    # The public id is globally unique, so no user component is needed -- unlike
+    # the old legacy-name revocation cache, two users cannot collide here.
+    return f"key:{public_id}"
 
 
 # --------------------------------------------------------------------------
@@ -485,176 +508,213 @@ def _revoked_cache_key(user_id: str, name: str) -> str:
 # --------------------------------------------------------------------------
 
 
-def persist_api_token(
-    user_id: str,
-    name: str,
-    jti: str,
-    scopes: Optional[List[str]],
-    issued_at: datetime,
-    expires_at: datetime,
-) -> None:
-    """Write the credentials row that makes a minted token live.
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
 
-    Called by `auth.generate_api_token`, not by the routes — see the docstring
-    there for why minting and persisting are one operation.
-    """
-    details: Dict[str, Any] = {
-        "name": name,
-        "jti": jti,
-        "issued_at": issued_at.isoformat(),
-        "expires_at": expires_at.isoformat(),
-    }
-    # Absent rather than null: `details->>'scopes' IS NULL` and
-    # `details->'scopes' = 'null'` must not both be things a reader has to
-    # handle, and absent is what "unrestricted" means everywhere else here.
-    if scopes is not None:
-        details["scopes"] = scopes
 
+def _select_key_row(public_id: str) -> Optional[Dict[str, Any]]:
     q = """
-    INSERT INTO credentials (user_id, entity, key, details)
-    VALUES (%s, %s, %s, %s)
+    SELECT user_id, public_id, secret_hash, name, scopes,
+           created_at, expires_at, last_used_at, revoked_at
+    FROM api_keys
+    WHERE public_id = %s
+    """
+    rows = list(query(db_cnf, q, (public_id,), as_dict=True))
+    return rows[0] if rows else None
+
+
+def _select_live_key(user_id: str, public_id: str) -> Optional[Dict[str, Any]]:
+    # Scoped to the caller in SQL rather than checked afterwards, so a miss and
+    # somebody else's public id are the same answer and this never confirms the
+    # existence of another user's key.
+    q = """
+    SELECT public_id, name, scopes, created_at, expires_at, last_used_at, revoked_at
+    FROM api_keys
+    WHERE user_id = %s AND public_id = %s AND revoked_at IS NULL
+    """
+    rows = list(query(db_cnf, q, (user_id, public_id), as_dict=True))
+    return rows[0] if rows else None
+
+
+def _select_any_key(user_id: str, public_id: str) -> Optional[Dict[str, Any]]:
+    q = """
+    SELECT public_id, name, revoked_at
+    FROM api_keys
+    WHERE user_id = %s AND public_id = %s
+    """
+    rows = list(query(db_cnf, q, (user_id, public_id), as_dict=True))
+    return rows[0] if rows else None
+
+
+def _active_name_exists(user_id: str, name: str) -> bool:
+    q = """
+    SELECT 1 FROM api_keys
+    WHERE user_id = %s AND name = %s AND revoked_at IS NULL
+    LIMIT 1
+    """
+    return bool(list(query(db_cnf, q, (user_id, name))))
+
+
+def _select_key_rows(user_id: str, include_revoked: bool) -> List[Dict[str, Any]]:
+    q = """
+    SELECT public_id, name, scopes, created_at, expires_at, last_used_at, revoked_at
+    FROM api_keys
+    WHERE user_id = %s {condition}
+    ORDER BY created_at DESC
+    """
+    condition = "" if include_revoked else "AND revoked_at IS NULL"
+    return list(
+        query(db_cnf, q.format(condition=condition), (user_id,), as_dict=True)
+    )
+
+
+def _insert_key_row(
+    user_id: str,
+    public_id: str,
+    secret_hash: bytes,
+    name: str,
+    scopes: List[str],
+    expires_at: datetime,
+    created_via: str,
+) -> None:
+    q = """
+    INSERT INTO api_keys
+      (user_id, public_id, secret_hash, name, scopes, expires_at, created_via)
+    VALUES (%s, %s, %s, %s, %s, %s, %s)
     """
     execute(
         db_cnf,
         q,
-        (user_id, API_TOKEN_ENTITY, name, orjson.dumps(details).decode("utf8")),
+        (user_id, public_id, secret_hash, name, scopes, expires_at, created_via),
     )
 
 
-def _select_api_token_row(jti: str) -> Optional[Dict[str, Any]]:
-    # Hits unique_api_token_jti (partial, STORING details/user_id/org_id/key),
-    # so this is an index-only read. See
-    # devops/migrations/20260904000001_api_token_hardening_jti_index.up.sql.
+def _rotate_key_row(
+    user_id: str, public_id: str, secret_hash: bytes
+) -> Optional[str]:
+    """Replace a live key's secret. Returns its name, or None when nothing
+    matched (unknown id, or somebody else's, or already revoked)."""
     q = """
-    SELECT user_id, key, details
-    FROM credentials
-    WHERE api_token_jti = %s
+    UPDATE api_keys SET secret_hash = %s
+    WHERE user_id = %s AND public_id = %s AND revoked_at IS NULL
+    RETURNING name
     """
-    rows = list(query(db_cnf, q, (jti,), as_dict=True))
-    return rows[0] if rows else None
+    rows = list(query(db_cnf, q, (secret_hash, user_id, public_id), as_dict=True))
+    return rows[0]["name"] if rows else None
 
 
-def _select_api_token_rows(user_id: str) -> List[Dict[str, Any]]:
+def _update_key_row(
+    user_id: str,
+    public_id: str,
+    name: Optional[str],
+    scopes: Optional[List[str]],
+) -> bool:
+    """Rename and/or narrow a live key. Raises on a name-conflict uniqueness
+    violation so the route can answer 409."""
+    sets: List[str] = []
+    params: List[Any] = []
+    if name is not None:
+        sets.append("name = %s")
+        params.append(name)
+    if scopes is not None:
+        sets.append("scopes = %s")
+        params.append(scopes)
+    if not sets:
+        return False
+    q = f"""
+    UPDATE api_keys SET {', '.join(sets)}
+    WHERE user_id = %s AND public_id = %s AND revoked_at IS NULL
+    """
+    execute(db_cnf, q, (*params, user_id, public_id))  # noqa: E501 -- set list
+    return True
+
+
+def _revoke_key_row(user_id: str, public_id: str) -> Optional[str]:
+    """Soft-revoke a live key. Returns its name, or None when nothing matched."""
     q = """
-    SELECT key, details, created
-    FROM credentials
-    WHERE user_id = %s AND entity = %s
-    ORDER BY created DESC
+    UPDATE api_keys SET revoked_at = now()
+    WHERE user_id = %s AND public_id = %s AND revoked_at IS NULL
+    RETURNING name
     """
-    return list(query(db_cnf, q, (user_id, API_TOKEN_ENTITY), as_dict=True))
+    rows = list(query(db_cnf, q, (user_id, public_id), as_dict=True))
+    return rows[0]["name"] if rows else None
 
 
-def _delete_api_token_row(user_id: str, jti: str) -> Optional[str]:
-    """Delete one key. Returns its name, or None when nothing matched.
+def record_credential_event(
+    user_id: str, action: str, object_key: str, actor: str
+) -> None:
+    """Append to the audit trail every mutation route keeps.
 
-    Scoped to the caller in SQL rather than checked afterwards, so a miss and
-    somebody else's jti are the same answer and this never confirms the
-    existence of another user's key.
+    Best-effort with a logged warning rather than a hard failure: the
+    mutation has already happened by the time this runs, and failing the
+    response would e.g. strand a minted key the caller was never shown.
     """
     q = """
-    DELETE FROM credentials
-    WHERE user_id = %s AND entity = %s AND api_token_jti = %s
-    RETURNING key
+    INSERT INTO credential_events (user_id, entity, object_key, action, actor)
+    VALUES (%s, 'api_key', %s, %s, %s)
     """
-    rows = list(query(db_cnf, q, (user_id, API_TOKEN_ENTITY, jti), as_dict=True))
-    return rows[0]["key"] if rows else None
-
-
-def _select_revocation_rows(user_id: str) -> List[Dict[str, Any]]:
-    q = """
-    SELECT key, created
-    FROM credentials
-    WHERE user_id = %s AND entity = %s
-    ORDER BY created DESC
-    """
-    return list(query(db_cnf, q, (user_id, REVOKED_ENTITY), as_dict=True))
-
-
-def _insert_revocation_row(user_id: str, name: str) -> None:
-    q = """
-    INSERT INTO credentials (user_id, entity, key, details)
-    VALUES (%s, %s, %s, '{}')
-    ON CONFLICT (user_id, entity, key) DO NOTHING
-    """
-    execute(db_cnf, q, (user_id, REVOKED_ENTITY, name))
-
-
-def _revocation_row_exists(user_id: str, name: str) -> bool:
-    q = """
-    SELECT 1
-    FROM credentials
-    WHERE user_id = %s AND entity = %s AND key = %s
-    LIMIT 1
-    """
-    return bool(list(query(db_cnf, q, (user_id, REVOKED_ENTITY, name))))
+    try:
+        execute(db_cnf, q, (user_id, object_key, action, actor))
+    except Exception:  # noqa: BLE001 -- audit must never take the request down
+        logger.warning(
+            "credential_events write failed (user %s, action %s, object %s)",
+            user_id,
+            action,
+            object_key,
+            exc_info=True,
+        )
 
 
 # --------------------------------------------------------------------------
-# Cached lookups
+# Cached lookups and the verifier
 # --------------------------------------------------------------------------
 
 
-def lookup_api_token(jti: str) -> Optional[Dict[str, Any]]:
-    key = _jti_cache_key(jti)
+def lookup_api_key(public_id: str) -> Optional[Dict[str, Any]]:
+    key = _cache_key(public_id)
     cached = _cache.get(key)
     if cached is not TtlCache._MISS:
         return cached
 
-    row = _select_api_token_row(jti)
+    row = _select_key_row(public_id)
     # Cached whether or not it was found — see the module docstring on why the
     # negative half is the important half.
     _cache.set(key, row)
     return row
 
 
-def legacy_key_revoked(user_id: str, name: str) -> bool:
-    """Has this user tombstoned legacy keys called `name`?
+def _touch_last_used(public_id: str, row: Dict[str, Any]) -> None:
+    """Record usage, at most once per interval per key, and never loudly.
 
-    What this CAN promise: a leaked pre-migration key is killable at all, which
-    it otherwise is not — nothing was ever persisted for it, so there is no row
-    to delete and positive validity has nothing to stand on.
-
-    What it CANNOT promise: precision. Names were never unique before this
-    migration (nothing enforced them, because nothing was stored), so a user
-    with two legacy keys both called "agent" kills both or neither. That
-    imprecision errs towards denying, which is the right direction, and it is
-    exactly the hazard `jti` removes for every key minted from now on. The fix
-    for a legacy key is to reissue it as a v2 one.
-    """
-    key = _revoked_cache_key(user_id, name)
-    cached = _cache.get(key)
-    if cached is not TtlCache._MISS:
-        return cached
-
-    revoked = _revocation_row_exists(user_id, name)
-    _cache.set(key, revoked)
-    return revoked
-
-
-# --------------------------------------------------------------------------
-# The verifier hook — called from auth.verify_api_token
-# --------------------------------------------------------------------------
-
-
-def _parse_iso(value: Any) -> Optional[datetime]:
-    if not isinstance(value, str):
-        return None
+    The cached row is refreshed with the value written, so the throttle holds
+    for the whole cache TTL too — otherwise every use inside one TTL window
+    would still see the pre-write `last_used_at` and write again."""
+    now = _now()
+    last_used_at = row.get("last_used_at")
+    if last_used_at is not None and now - last_used_at < LAST_USED_WRITE_INTERVAL:
+        return
     try:
-        parsed = datetime.fromisoformat(value)
-    except ValueError:
-        return None
-    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+        execute(
+            db_cnf,
+            "UPDATE api_keys SET last_used_at = %s WHERE public_id = %s",
+            (now, public_id),
+        )
+    except Exception:
+        # noqa: BLE001 -- usage telemetry must never take the request down
+        logger.warning("last_used_at write failed (key %s)", public_id, exc_info=True)
+        return
+
+    _cache.set(_cache_key(public_id), {**row, "last_used_at": now})
 
 
-def assert_token_row_live(claims: Dict[str, Any]) -> None:
-    """Raise AuthError unless this token's backing state says it is still live.
+def verify_api_key(token: str) -> Dict[str, Any]:
+    """Verify an opaque `vlab_` bearer and return the claims its row grants.
 
-    Called by `auth.verify_api_token` AFTER the signature, audience, issuer and
-    (when present) `exp` have been checked, so everything here can trust the
-    claims. This is the check the `# TODO: check payload ("id") against
-    blacklist / whitelist` was standing in for.
+    Raises AuthError on anything else. One shape of AuthError for every way a
+    key can be dead — unknown, wrong secret, expired, revoked — so the wire
+    never distinguishes between them.
     """
-    revoked = AuthError(
+    dead = AuthError(
         {
             "code": "token_revoked",
             "description": "This API key has been revoked or has expired.",
@@ -662,102 +722,59 @@ def assert_token_row_live(claims: Dict[str, Any]) -> None:
         401,
     )
 
-    version = claims.get(VERSION_CLAIM)
-    user_id = claims.get("sub")
+    try:
+        public_id, secret = parse_api_key_token(token)
+    except ValueError:
+        raise dead
 
-    if isinstance(version, int) and version >= TOKEN_VERSION:
-        jti = claims.get("jti")
-        if not jti:
-            # Only reachable by something holding the signing secret; a v2 token
-            # without a jti has no row it could ever match, so fail closed.
-            raise revoked
-        if "exp" not in claims:
-            # Same: our mint path always sets one. Refusing an unexpiring v2
-            # token means the TTL cannot be dropped by re-signing.
-            raise revoked
-
-        row = lookup_api_token(jti)
-        if row is None:
-            raise revoked
-        if row["user_id"] != user_id:
-            # A jti is a server-side uuid4 so this should be impossible; if it
-            # ever happens it is a bug or an attack, and either way not a login.
-            logger.warning("api key jti %s does not belong to sub %s", jti, user_id)
-            raise revoked
-
-        expires_at = _parse_iso((row.get("details") or {}).get("expires_at"))
-        if expires_at is not None and expires_at <= datetime.now(timezone.utc):
-            # Belt and braces: the JWT's own `exp` is the primary gate and jose
-            # already enforced it. Checking the row too means shortening a key's
-            # life by editing its row takes effect without reissuing the token.
-            raise revoked
-        return
-
-    # Legacy (kind 2). No row exists and none is required — this is the
-    # compatibility decision: every key minted before the hardening migration
-    # keeps working exactly as it did. The only thing that can kill one is a
-    # tombstone.
-    name = claims.get(NAME_CLAIM)
-    if name and user_id and legacy_key_revoked(user_id, name):
-        raise revoked
-
-
-def row_scopes(claims: Dict[str, Any]) -> Optional[List[str]]:
-    """Scopes as the credentials row states them, or None if there is no row."""
-    jti = claims.get("jti")
-    if not jti:
-        return None
-    row = lookup_api_token(jti)
+    row = lookup_api_key(public_id)
     if row is None:
-        return None
-    return normalize_scopes((row.get("details") or {}).get("scopes"))
+        raise dead
 
+    # Compare before consulting revoked_at/expiry, so a caller probing with a
+    # wrong secret for a revoked key learns nothing about the row.
+    try:
+        expected = bytes(row["secret_hash"])
+    except Exception:  # noqa: BLE001 -- a malformed row must not become a 500
+        raise dead
+    if not hmac.compare_digest(hash_secret(secret), expected):
+        raise dead
 
-def effective_scopes(claims: Dict[str, Any]) -> Optional[List[str]]:
-    """The scopes actually in force for a verified token.
+    expires_at = row.get("expires_at")
+    if expires_at is not None and expires_at <= _now():
+        raise dead
+    if row.get("revoked_at") is not None:
+        raise dead
 
-    The row wins when it has scopes, so narrowing a key takes effect without
-    reissuing it. Our own mint path writes both sides identically, so they only
-    diverge if somebody edits the row — which is the point.
-    """
-    version = claims.get(VERSION_CLAIM)
-    if isinstance(version, int) and version >= TOKEN_VERSION:
-        from_row = row_scopes(claims)
-        if from_row is not None:
-            return from_row
-    return normalize_scopes(claims.get(SCOPES_CLAIM))
+    _touch_last_used(public_id, row)
+
+    return {
+        "sub": row["user_id"],
+        "scopes": normalize_scopes(row.get("scopes")) or [],
+        "type": "api_key",
+    }
 
 
 def scopes_for_token(token: str) -> Optional[List[str]]:
     """Scopes in force for a raw bearer token, or None for unrestricted.
 
-    Deliberately only inspects HS256 tokens. An Auth0 RS256 token is a human
-    dashboard session, carries no scopes claim, and — crucially — re-verifying
-    one costs a network fetch of Auth0's JWKS (`auth.verify_token`). Peeking at
-    the header first keeps this dependency free of network IO.
+    Only `vlab_` tokens have scopes from this module; anything else is an
+    Auth0 dashboard session, which is unrestricted exactly as a human session
+    in the dashboard is.
 
     An unverifiable token returns None rather than raising: `get_current_user`
-    is what turns a bad token into a 401, and a 403 from here would mask it with
-    a worse error.
+    is what turns a bad token into a 401, and a response from here would mask
+    it with a worse error.
     """
-    try:
-        header = jwt.get_unverified_header(token)
-    except Exception:
+    if not token.startswith(TOKEN_PREFIX):
         return None
 
-    if header.get("alg") != "HS256":
-        return None
-
-    # Local import: `auth` imports this module lazily (see verify_api_token), so
-    # importing it at module level here would be a cycle in the other direction.
-    from .auth import verify_api_token
-
     try:
-        claims = verify_api_token(token)
+        claims = verify_api_key(token)
     except AuthError:
         return None
 
-    return effective_scopes(claims)
+    return claims["scopes"]
 
 
 # --------------------------------------------------------------------------
@@ -769,8 +786,8 @@ def require_scope(scope: str):
     """Dependency factory: `Depends(require_scope("studies:write"))`.
 
     Note this re-verifies the token that `get_current_user` already verified.
-    For an API key that is an HS256 decode plus a cache hit — microseconds — and
-    the alternative is threading state through `deps.py`, which is shared with
+    For an API key that is a cached row lookup — microseconds — and the
+    alternative is threading state through `deps.py`, which is shared with
     other route modules. For an Auth0 token it does nothing at all.
     """
 
@@ -812,14 +829,10 @@ async def scope_enforcement_middleware(request: Request, call_next):
 
     scopes = scopes_for_token(token)
     if not is_authorized(scopes, request.method, request.url.path):
+        wanted = required_scope(request.method, request.url.path) or request.url.path
         return JSONResponse(
             status_code=status.HTTP_403_FORBIDDEN,
-            content={
-                "detail": (
-                    "This API key is not scoped for "
-                    f"{required_scope(request.method, request.url.path) or request.url.path}"
-                )
-            },
+            content={"detail": f"This API key is not scoped for {wanted}"},
         )
 
     return await call_next(request)
@@ -831,31 +844,91 @@ def add_scope_enforcement(app) -> None:
 
 
 # --------------------------------------------------------------------------
+# Mint
+# --------------------------------------------------------------------------
+
+
+def actor_for_request(bearer: str) -> str:
+    """Who performed a management mutation: the dashboard session, or the key
+    that was itself the caller. Used for the credential_events audit trail."""
+    if not bearer.startswith(TOKEN_PREFIX):
+        return "dashboard"
+    try:
+        public_id, _ = parse_api_key_token(bearer)
+    except ValueError:
+        return "dashboard"
+    return f"api:{public_id}"
+
+
+def issue_api_key(
+    user_id: str,
+    name: str,
+    scopes: List[str],
+    ttl_days: int = API_KEY_TTL_DAYS,
+    issued_at: Optional[datetime] = None,
+    created_via: str = "dashboard",
+) -> tuple[str, str]:
+    """Mint a v2 key and persist its row. Returns (token, public_id).
+
+    Row first, token second is the only order that can be right: validity is
+    positive (a key is live iff its row is live), so a token handed out before
+    its row existed would be dead on arrival and a token whose row write failed
+    would never have been handed out at all.
+
+    Raises psycopg.errors.UniqueViolation only when the (user, name) conflict
+    won a race with the caller's pre-check. A public_id collision retries with a
+    fresh id instead: that index exists for lookup, not for ceremony.
+    """
+    now = issued_at or _now()
+    expires_at = now + timedelta(days=ttl_days)
+
+    for _ in range(4):
+        public_id = _random_base62(PUBLIC_ID_LENGTH)
+        secret = _random_secret()
+        try:
+            _insert_key_row(
+                user_id=user_id,
+                public_id=public_id,
+                secret_hash=hash_secret(secret),
+                name=name,
+                scopes=scopes,
+                expires_at=expires_at,
+                created_via=created_via,
+            )
+        except psycopg.errors.UniqueViolation:
+            if _active_name_exists(user_id=user_id, name=name):
+                raise
+            continue
+
+        return f"{TOKEN_PREFIX}{public_id}_{secret}", public_id
+
+    # 62^8 public ids; four collisions in a row is not a real code path.
+    raise RuntimeError("could not generate a unique public id")  # pragma: no cover
+
+
+# --------------------------------------------------------------------------
 # Routes
 # --------------------------------------------------------------------------
 
 
 class CreateApiKeyRequest(BaseModel):
     name: str
-
-    # Both optional, and both default to today's behaviour widened only by the
-    # TTL: an unscoped key with a bounded life. A caller that passes neither
-    # gets exactly the key the dashboard has always asked for, except that it
-    # now expires.
-    scopes: Optional[List[str]] = None
-    expires_in_days: Optional[int] = Field(
-        default=None, ge=1, le=MAX_API_TOKEN_TTL_DAYS
-    )
+    # Required: a v2 key is never minted unrestricted by omission. "Full
+    # access" is an explicit ["*"], which the UI badges as such.
+    scopes: List[str]
+    # NOTE: no expires_in_days. The life of a key is fixed at 365 days; a key
+    # that needs to die sooner is rotated or revoked. An expires_in_days in the
+    # body is ignored (pydantic drops unknown fields).
 
 
 class CreateApiKeyResponseData(BaseModel):
-    # name/id/token are the shape `dashboard/src/helpers/api.ts:292` already
-    # consumes and MUST NOT change. scopes/expires_at are additive.
+    # name/id/token are the shape `dashboard/src/helpers/api.ts` consumes and
+    # MUST NOT change. scopes/expires_at are additive.
     name: str
     id: str
     token: str
-    scopes: Optional[List[str]] = None
-    expires_at: Optional[str] = None
+    scopes: List[str]
+    expires_at: str
 
 
 class CreateApiKeyResponse(BaseModel):
@@ -865,45 +938,65 @@ class CreateApiKeyResponse(BaseModel):
 class ApiKeyInfo(BaseModel):
     id: str
     name: str
-    scopes: Optional[List[str]] = None
+    scopes: List[str]
     created: Optional[datetime] = None
     expires_at: Optional[str] = None
     expired: bool = False
-
-
-class LegacyRevocationInfo(BaseModel):
-    name: str
-    created: Optional[datetime] = None
+    revoked: bool = False
+    last_used_at: Optional[datetime] = None
+    revoked_at: Optional[datetime] = None
 
 
 class ListApiKeysResponseData(BaseModel):
     keys: List[ApiKeyInfo]
-    legacy_revocations: List[LegacyRevocationInfo]
 
 
 class ListApiKeysResponse(BaseModel):
     data: ListApiKeysResponseData
 
 
-class RevokeLegacyKeyRequest(BaseModel):
-    name: str
+class UpdateApiKeyRequest(BaseModel):
+    name: Optional[str] = None
+    scopes: Optional[List[str]] = None
 
 
-@router.post("/users/api-key", status_code=201)
-async def create_api_key(
-    key_request: CreateApiKeyRequest,
-    user: Annotated[User, Depends(get_current_user)],
-    credentials: Annotated[HTTPAuthorizationCredentials, Depends(security)],
-) -> CreateApiKeyResponse:
-    """Mint a key. Response shape is unchanged from the pre-hardening endpoint."""
-    name = key_request.name.strip()
+def _validate_name(name: str) -> str:
+    name = name.strip()
     if not name:
         raise HTTPException(status_code=400, detail="name must not be blank")
     if len(name) > 200:
         raise HTTPException(
             status_code=400, detail="name must be 200 characters or fewer"
         )
+    return name
 
+
+def _key_info(row: Dict[str, Any], now: Optional[datetime] = None) -> ApiKeyInfo:
+    now = now or _now()
+    expires_at = row.get("expires_at")
+    revoked_at = row.get("revoked_at")
+    return ApiKeyInfo(
+        id=row["public_id"],
+        name=row["name"],
+        scopes=normalize_scopes(row.get("scopes")) or [],
+        created=row.get("created_at"),
+        expires_at=expires_at.isoformat() if expires_at else None,
+        expired=expires_at is not None and expires_at <= now,
+        revoked=revoked_at is not None,
+        last_used_at=row.get("last_used_at"),
+        revoked_at=revoked_at,
+    )
+
+
+@router.post("/users/api-keys", status_code=201)
+async def create_api_key(
+    key_request: CreateApiKeyRequest,
+    user: Annotated[User, Depends(get_current_user)],
+    credentials: Annotated[HTTPAuthorizationCredentials, Depends(security)],
+    _: Annotated[None, Depends(require_scope("auth:write"))] = None,
+) -> CreateApiKeyResponse:
+    """Mint a key. The 201 body is the only place the secret ever appears."""
+    name = _validate_name(key_request.name)
     scopes = validate_scopes(key_request.scopes)
 
     # Attenuation, checked here rather than in the middleware because the
@@ -921,32 +1014,39 @@ async def create_api_key(
             detail="Cannot mint a key with more scopes than the key minting it",
         )
 
-    ttl_days = key_request.expires_in_days or API_TOKEN_TTL_DAYS
-    # The clock is passed in rather than taken twice, so the `expires_at` in the
-    # response is byte-identical to the one in the row and in the token's `exp`.
-    issued_at = datetime.now(timezone.utc)
-    expires_at = issued_at + timedelta(days=ttl_days)
-
-    try:
-        token, jti = generate_api_token(
-            user_id=user.user_id,
-            name=name,
-            scopes=scopes,
-            ttl_days=ttl_days,
-            issued_at=issued_at,
-        )
-    except psycopg.errors.UniqueViolation:
-        # unique_entity_key_per_user. Surfaced rather than swallowed: silently
+    if _active_name_exists(user.user_id, name):
+        # active_name_per_user. Surfaced rather than swallowed: silently
         # returning a second live key with the same name would make the list
-        # endpoint ambiguous and revocation-by-name meaningless.
+        # endpoint ambiguous.
         raise HTTPException(
             status_code=409, detail=f"An API key named '{name}' already exists"
         )
 
+    try:
+        token, public_id = issue_api_key(
+            user_id=user.user_id, name=name, scopes=scopes
+        )
+    except psycopg.errors.UniqueViolation:
+        raise HTTPException(
+            status_code=409, detail=f"An API key named '{name}' already exists"
+        )
+
+    row = _select_key_row(public_id)
+    expires_at = row["expires_at"] if row else _now() + timedelta(
+        days=API_KEY_TTL_DAYS
+    )
+
+    record_credential_event(
+        user_id=user.user_id,
+        action="created",
+        object_key=public_id,
+        actor=actor_for_request(credentials.credentials),
+    )
+
     return CreateApiKeyResponse(
         data=CreateApiKeyResponseData(
             name=name,
-            id=jti,
+            id=public_id,
             token=token,
             scopes=scopes,
             expires_at=expires_at.isoformat(),
@@ -957,81 +1057,180 @@ async def create_api_key(
 @router.get("/users/api-keys")
 async def list_api_keys(
     user: Annotated[User, Depends(get_current_user)],
+    include_revoked: bool = False,
     _: Annotated[None, Depends(require_scope("auth:read"))] = None,
 ) -> ListApiKeysResponse:
-    """List this user's live keys.
+    """List this user's live keys; revoked ones only behind include_revoked."""
+    now = _now()
+    keys = [
+        _key_info(row, now)
+        for row in _select_key_rows(user.user_id, include_revoked)
+    ]
+    return ListApiKeysResponse(data=ListApiKeysResponseData(keys=keys))
 
-    Legacy (pre-hardening) keys are NOT here and cannot be: nothing was ever
-    persisted for them, so the server does not know they exist. `legacy_revocations`
-    is the one thing that can be shown about them — the names this user has
-    tombstoned.
-    """
-    now = datetime.now(timezone.utc)
-    keys = []
-    for row in _select_api_token_rows(user.user_id):
-        details = row.get("details") or {}
-        expires_at = _parse_iso(details.get("expires_at"))
-        keys.append(
-            ApiKeyInfo(
-                id=str(details.get("jti") or ""),
-                name=row["key"],
-                scopes=normalize_scopes(details.get("scopes")),
-                created=row.get("created"),
-                expires_at=details.get("expires_at"),
-                expired=expires_at is not None and expires_at <= now,
+
+@router.patch("/users/api-keys/{public_id}")
+async def update_api_key(
+    public_id: str,
+    update: UpdateApiKeyRequest,
+    user: Annotated[User, Depends(get_current_user)],
+    credentials: Annotated[HTTPAuthorizationCredentials, Depends(security)],
+    _: Annotated[None, Depends(require_scope("auth:write"))] = None,
+) -> ApiKeyInfo:
+    """Rename and/or narrow a key. Widening is a 400, and the row is left
+    untouched — a management route may never hand out power the key did not
+    already have."""
+    row = _select_live_key(user.user_id, public_id)
+    if row is None:
+        # 404 rather than 403 on somebody else's public id, so this never
+        # confirms that another user's key exists.
+        raise HTTPException(status_code=404, detail="No such API key")
+
+    if update.name is None and update.scopes is None:
+        raise HTTPException(status_code=400, detail="nothing to update")
+
+    new_name = None
+    if update.name is not None:
+        new_name = _validate_name(update.name)
+
+    new_scopes = None
+    if update.scopes is not None:
+        new_scopes = validate_scopes(update.scopes)
+        current = normalize_scopes(row.get("scopes")) or []
+        # Narrow-only: every scope the request keeps must already be granted by
+        # the row. Dropping `*` is fine (everything was granted by it); adding
+        # anything else, or asking for unrestricted, is not expressible here
+        # and is a 400.
+        widening = [s for s in new_scopes if not scopes_allow(current, s)]
+        if widening:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "scopes can only be narrowed: the key does not already "
+                    f"grant {', '.join(widening)}"
+                ),
             )
+
+    if new_name is not None and new_name != row["name"]:
+        if _active_name_exists(user.user_id, new_name):
+            raise HTTPException(
+                status_code=409,
+                detail=f"An API key named '{new_name}' already exists",
+            )
+
+    try:
+        _update_key_row(user.user_id, public_id, new_name, new_scopes)
+    except psycopg.errors.UniqueViolation:
+        raise HTTPException(
+            status_code=409,
+            detail=f"An API key named '{new_name}' already exists",
         )
 
-    revocations = [
-        LegacyRevocationInfo(name=r["key"], created=r.get("created"))
-        for r in _select_revocation_rows(user.user_id)
-    ]
+    # The cached row still carries the old name/scopes; drop it so the
+    # narrowing takes effect on this replica immediately rather than after
+    # the TTL.
+    _cache.delete(_cache_key(public_id))
 
-    return ListApiKeysResponse(
-        data=ListApiKeysResponseData(keys=keys, legacy_revocations=revocations)
+    record_credential_event(
+        user_id=user.user_id,
+        action="updated",
+        object_key=public_id,
+        actor=actor_for_request(credentials.credentials),
+    )
+
+    row = _select_live_key(user.user_id, public_id)
+    # Cannot be None: the row was live a moment ago and only these routes
+    # mutate it. The fall-through answers nothing if a concurrent revoke won.
+    if row is None:
+        raise HTTPException(status_code=404, detail="No such API key")
+    return _key_info(row)
+
+
+@router.post("/users/api-keys/{public_id}/rotate", status_code=201)
+async def rotate_api_key(
+    public_id: str,
+    user: Annotated[User, Depends(get_current_user)],
+    credentials: Annotated[HTTPAuthorizationCredentials, Depends(security)],
+    _: Annotated[None, Depends(require_scope("auth:write"))] = None,
+) -> CreateApiKeyResponse:
+    """Replace a live key's secret. Everything else about the row — name,
+    scopes, public id, expiry — is unchanged. The 201 body is the only place
+    the new secret ever appears; there is no grace period, and overlap is
+    what minting a second key is for."""
+    row = _select_live_key(user.user_id, public_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="No such API key")
+
+    secret = _random_secret()
+    name = _rotate_key_row(user.user_id, public_id, hash_secret(secret))
+    if name is None:
+        raise HTTPException(status_code=404, detail="No such API key")
+
+    # The cached row still carries the old hash; drop it so the OLD secret
+    # stops working on this replica immediately (and everywhere else within
+    # the TTL — the same bound revocation has).
+    _cache.delete(_cache_key(public_id))
+
+    record_credential_event(
+        user_id=user.user_id,
+        action="rotated",
+        object_key=public_id,
+        actor=actor_for_request(credentials.credentials),
+    )
+
+    row = _select_live_key(user.user_id, public_id)
+    return CreateApiKeyResponse(
+        data=CreateApiKeyResponseData(
+            name=name,
+            id=public_id,
+            token=f"{TOKEN_PREFIX}{public_id}_{secret}",
+            scopes=normalize_scopes(row.get("scopes")) or [] if row else [],
+            expires_at=row["expires_at"].isoformat() if row else None,
+        )
     )
 
 
-@router.delete("/users/api-keys/{key_id}", status_code=204)
-async def revoke_api_key(
-    key_id: str,
-    user: Annotated[User, Depends(get_current_user)],
-    _: Annotated[None, Depends(require_scope("auth:write"))] = None,
-):
-    """Revoke a key by its id (the `jti`). Deleting the row IS the revocation."""
-    name = _delete_api_token_row(user.user_id, key_id)
-    if name is None:
-        # 404 rather than 403 on somebody else's key id, so this never confirms
-        # that another user's key exists.
-        raise HTTPException(status_code=404, detail="No such API key")
+def revoke_key_for_user(user_id: str, public_id: str, actor: str) -> bool:
+    """Soft-revoke one of the caller's keys. Shared by the DELETE route and
+    the MCP revoke tool. Returns False when the id is not one of this user's
+    keys (unknown or somebody else's: the same answer either way)."""
+    if _revoke_key_row(user_id, public_id) is None:
+        if _select_any_key(user_id, public_id) is None:
+            return False
+        return True
 
     # Local eviction only. Other replicas keep serving this key until their own
     # cache entry ages out — up to CACHE_TTL_SECONDS. That window is the price
-    # of negative caching and is stated here so nobody has to infer it.
-    _cache.delete(_jti_cache_key(key_id))
+    # of negative caching and is stated in the route so nobody has to infer it.
+    _cache.delete(_cache_key(public_id))
+
+    record_credential_event(
+        user_id=user_id,
+        action="revoked",
+        object_key=public_id,
+        actor=actor,
+    )
+    return True
+
+
+@router.delete("/users/api-keys/{public_id}", status_code=204)
+async def revoke_api_key(
+    public_id: str,
+    user: Annotated[User, Depends(get_current_user)],
+    credentials: Annotated[HTTPAuthorizationCredentials, Depends(security)],
+    _: Annotated[None, Depends(require_scope("auth:write"))] = None,
+):
+    """Revoke a key (soft: the row stays for audit and to hold the name's
+    history). Idempotent: a second DELETE on a revoked key is still a 204."""
+    if not revoke_key_for_user(
+        user_id=user.user_id,
+        public_id=public_id,
+        actor=actor_for_request(credentials.credentials),
+    ):
+        # 404 rather than 403 on somebody else's public id, so this never
+        # confirms that another user's key exists.
+        raise HTTPException(status_code=404, detail="No such API key")
 
     # Explicit empty response: a 204 must not carry a body, and returning None
     # would have FastAPI serialise `null` into one.
     return Response(status_code=status.HTTP_204_NO_CONTENT)
-
-
-@router.post("/users/api-keys/legacy-revocations", status_code=201)
-async def revoke_legacy_api_key(
-    request: RevokeLegacyKeyRequest,
-    user: Annotated[User, Depends(get_current_user)],
-    _: Annotated[None, Depends(require_scope("auth:write"))] = None,
-) -> LegacyRevocationInfo:
-    """Tombstone every pre-hardening key of this user with the given name.
-
-    The escape hatch for a leaked key minted before the hardening migration.
-    Coarse by construction — see `legacy_key_revoked`. There is deliberately no
-    endpoint to remove a tombstone: un-revoking a key you have already declared
-    leaked is not an operation worth making one request away.
-    """
-    name = request.name.strip()
-    if not name:
-        raise HTTPException(status_code=400, detail="name must not be blank")
-
-    _insert_revocation_row(user.user_id, name)
-    _cache.delete(_revoked_cache_key(user.user_id, name))
-    return LegacyRevocationInfo(name=name, created=datetime.now(timezone.utc))

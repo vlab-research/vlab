@@ -61,7 +61,7 @@ from facebook_business.exceptions import FacebookRequestError  # noqa: E402
 
 from . import api_keys as ak  # noqa: E402
 from . import meta  # noqa: E402
-from .auth import DifferentAuthError, generate_api_token  # noqa: E402
+from .auth import DifferentAuthError  # noqa: E402
 
 USER = "test|meta-proxy"
 OTHER_USER = "test|meta-proxy-other"
@@ -134,7 +134,11 @@ def _credential(user_id: str, entity: str, key: str, details: Dict[str, Any]):
 
 
 def _key(user_id: str = USER, scopes: Optional[List[str]] = None, name: str = "k"):
-    token, _ = generate_api_token(user_id=user_id, name=name, scopes=scopes)
+    # v2 keys always carry explicit scopes; the v1 "no scopes means
+    # unrestricted" case is expressed as ["*"].
+    token, _ = ak.issue_api_key(
+        user_id=user_id, name=name, scopes=scopes if scopes is not None else ["*"]
+    )
     return {"Authorization": f"Bearer {token}"}
 
 

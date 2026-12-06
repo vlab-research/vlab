@@ -26,11 +26,6 @@ const accounts: AccountType[] = [
   },
   {
     name: '',
-    authType: 'api_key',
-    credentials: {},
-  },
-  {
-    name: '',
     authType: 'alchemer',
     credentials: {
       api_token: '',

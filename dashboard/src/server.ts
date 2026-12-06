@@ -23,6 +23,7 @@ export const makeServer = ({ environment = 'development' } = {}) => {
       studyProgress: Model,
       segmentProgress: Model,
       account: Model,
+      apiKey: Model,
     },
 
     seeds(server) {
@@ -112,6 +113,33 @@ export const makeServer = ({ environment = 'development' } = {}) => {
       ];
 
       connectedAccounts.map(account => createAccountResource(server, account));
+
+      // Keys carry public metadata only: the mock, like the real API, can never
+      // produce a secret outside a mint/rotate response.
+      const inAYear = new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString();
+      const aMonthAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
+      server.create('apiKey', {
+        id: 'k7Q2mX9a',
+        name: 'hpv-agent',
+        scopes: ['studies:write', 'stats:read', 'responses:read'],
+        created: aMonthAgo,
+        expires_at: inAYear,
+        expired: false,
+        revoked: false,
+        last_used_at: new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString(),
+        revoked_at: null,
+      });
+      server.create('apiKey', {
+        id: 'aBc3dE5f',
+        name: 'old-agent',
+        scopes: ['*'],
+        created: new Date(Date.now() - 400 * 24 * 60 * 60 * 1000).toISOString(),
+        expires_at: new Date(Date.now() - 35 * 24 * 60 * 60 * 1000).toISOString(),
+        expired: true,
+        revoked: true,
+        last_used_at: null,
+        revoked_at: new Date(Date.now() - 20 * 24 * 60 * 60 * 1000).toISOString(),
+      });
 
       const studyconf = {
         general: {
@@ -303,6 +331,119 @@ export const makeServer = ({ environment = 'development' } = {}) => {
         return {
           data: studyResource,
         };
+      });
+
+      this.get('/users/api-keys', ({ db }, request) => {
+        if (!isAuthenticatedRequest(request)) {
+          return unauthorizedResponse;
+        }
+
+        const includeRevoked =
+          request.queryParams.include_revoked === 'true';
+        const data = (Array.from(db.apiKeys as any) as any[]).filter(
+          key => includeRevoked || !key.revoked
+        );
+
+        return {
+          data: {
+            keys: data,
+          },
+        };
+      });
+
+      this.post('/users/api-keys', (schema, request) => {
+        if (!isAuthenticatedRequest(request)) {
+          return unauthorizedResponse;
+        }
+
+        const { name, scopes } = JSON.parse(request.requestBody);
+        if (!name || !name.trim()) {
+          return new Response(
+            400,
+            { 'content-type': 'application/json' },
+            { detail: 'name must not be blank' }
+          );
+        }
+
+        const id = chance.string({
+          length: 8,
+          pool: '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz',
+        });
+
+        // A fake secret, shaped like a real one. The mock still never stores
+        // it: it exists only in this one response.
+        const token = `vlab_${id}_${chance.string({ length: 44, pool: 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789' })}`;
+        const expires_at = new Date(
+          Date.now() + 365 * 24 * 60 * 60 * 1000
+        ).toISOString();
+
+        server.create('apiKey', {
+          id,
+          name: name.trim(),
+          scopes,
+          created: new Date().toISOString(),
+          expires_at,
+          expired: false,
+          revoked: false,
+          last_used_at: null,
+          revoked_at: null,
+        });
+
+        return {
+          data: {
+            name: name.trim(),
+            id,
+            token,
+            scopes,
+            expires_at,
+          },
+        };
+      });
+
+      this.post('/users/api-keys/:id/rotate', ({ db }, request) => {
+        if (!isAuthenticatedRequest(request)) {
+          return unauthorizedResponse;
+        }
+
+        const id = request.params.id;
+        const keys = Array.from(db.apiKeys as any) as any[];
+        const key = keys.find(k => k.id === id && !k.revoked);
+        if (!key) {
+          return new Response(404, { 'content-type': 'application/json' }, {
+            detail: 'No such API key',
+          });
+        }
+
+        const token = `vlab_${id}_${chance.string({ length: 44, pool: 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789' })}`;
+
+        return {
+          data: {
+            name: key.name,
+            id,
+            token,
+            scopes: key.scopes,
+            expires_at: key.expires_at,
+          },
+        };
+      });
+
+      this.delete('/users/api-keys/:id', ({ db }, request) => {
+        if (!isAuthenticatedRequest(request)) {
+          return unauthorizedResponse;
+        }
+
+        const id = request.params.id;
+        const keys = Array.from(db.apiKeys as any) as any[];
+        const key = keys.find(k => k.id === id);
+        if (!key) {
+          return new Response(404, { 'content-type': 'application/json' }, {
+            detail: 'No such API key',
+          });
+        }
+
+        key.revoked = true;
+        key.revoked_at = new Date().toISOString();
+        return new Response(204);
       });
 
       this.get('/accounts', ({ db }, request) => {

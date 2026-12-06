@@ -52,7 +52,7 @@ from ..sdk import mcp_tools as mt  # noqa: E402
 from ..sdk.test_mcp_tools import study  # noqa: E402
 from . import api_keys as ak  # noqa: E402
 from . import mcp_server as ms  # noqa: E402
-from .auth import DifferentAuthError, generate_api_token  # noqa: E402
+from .auth import DifferentAuthError  # noqa: E402
 from .deps import User  # noqa: E402
 
 USER = "test|mcp"
@@ -593,7 +593,7 @@ def test_the_runbook_end_to_end_through_post_mcp(app_client, org):
     help tells a researcher to ask for. Everything between the JSON-RPC frame
     and the database is real.
     """
-    token, _ = generate_api_token(
+    token, _ = ak.issue_api_key(
         user_id=USER,
         name="agent",
         scopes=["studies:write", "optimize:read"],
@@ -650,7 +650,7 @@ def test_the_runbook_end_to_end_through_post_mcp(app_client, org):
 
 def test_a_read_only_key_cannot_push_through_mcp(app_client, org):
     """The property the whole scope table exists for, on the real service."""
-    token, _ = generate_api_token(user_id=USER, name="ro", scopes=["studies:read"])
+    token, _ = ak.issue_api_key(user_id=USER, name="ro", scopes=["studies:read"])
 
     message, is_error = call_tool(
         app_client,
@@ -667,7 +667,7 @@ def test_a_write_that_the_models_reject_is_a_422_not_a_stored_row(app_client, or
     """The strict twins have to apply here too. A misspelled field reaching the
     database as a silently-dropped key is the failure `study_conf_strict.py`
     exists to prevent, and this transport parses the body itself."""
-    token, _ = generate_api_token(user_id=USER, name="w", scopes=["studies:write"])
+    token, _ = ak.issue_api_key(user_id=USER, name="w", scopes=["studies:write"])
 
     made, _ = call_tool(app_client, "create_study", {"org": org, "name": "S"}, token)
     sections = study()
@@ -697,7 +697,7 @@ def test_a_handlers_404_reaches_a_tool_as_a_tool_error(app_client, org):
     exists (see `test_mcp_stdio`), so it is the wrong tool to ask about a 404.
     This one 404s because `create_study` on an org the caller is not in does.
     """
-    token, _ = generate_api_token(user_id=USER, name="x", scopes=["studies:write"])
+    token, _ = ak.issue_api_key(user_id=USER, name="x", scopes=["studies:write"])
 
     message, is_error = call_tool(
         app_client,
@@ -720,11 +720,11 @@ def test_discovery_through_mcp_with_a_read_only_key(app_client, org):
     an agent would have to be given a key that can also write in order to find
     out what it could write to.
     """
-    token, _ = generate_api_token(user_id=USER, name="ro", scopes=["studies:read"])
+    token, _ = ak.issue_api_key(user_id=USER, name="ro", scopes=["studies:read"])
 
     # A study to find. Created with a second, wider key -- the read-only one
     # must not be able to do this, which the test below the runbook pins.
-    writer, _ = generate_api_token(user_id=USER, name="w", scopes=["studies:write"])
+    writer, _ = ak.issue_api_key(user_id=USER, name="w", scopes=["studies:write"])
     made, is_error = call_tool(
         app_client, "create_study", {"org": org, "name": "HPV Nigeria"}, writer
     )
@@ -745,7 +745,7 @@ def test_discovery_through_mcp_with_a_read_only_key(app_client, org):
 
 
 def test_list_studies_paging_survives_the_in_process_call(app_client, org):
-    token, _ = generate_api_token(user_id=USER, name="rw", scopes=["studies:write"])
+    token, _ = ak.issue_api_key(user_id=USER, name="rw", scopes=["studies:write"])
 
     for name in ("A", "B", "C"):
         made, is_error = call_tool(
@@ -770,7 +770,7 @@ def test_an_out_of_range_limit_is_rejected_in_process_too(app_client, org):
     """FastAPI's `Query(ge=1, le=500)` only runs when FastAPI parses a query
     string, and this transport calls the handler directly. Without the
     handler's own check a negative offset reaches psycopg as a 500."""
-    token, _ = generate_api_token(user_id=USER, name="ro", scopes=["studies:read"])
+    token, _ = ak.issue_api_key(user_id=USER, name="ro", scopes=["studies:read"])
 
     message, is_error = call_tool(
         app_client, "list_studies", {"org": org, "limit": 10_000}, token
@@ -806,7 +806,7 @@ def test_cost_over_time_reads_the_report_a_plan_run_wrote(app_client, org):
     call returns the same shape the HTTP route serialises, which is the half
     that has no other test.
     """
-    writer, _ = generate_api_token(user_id=USER, name="w", scopes=["studies:write"])
+    writer, _ = ak.issue_api_key(user_id=USER, name="w", scopes=["studies:write"])
     made, is_error = call_tool(
         app_client, "create_study", {"org": org, "name": "HPV"}, writer
     )
@@ -829,7 +829,7 @@ def test_cost_over_time_reads_the_report_a_plan_run_wrote(app_client, org):
         db_conf,
     )
 
-    token, _ = generate_api_token(user_id=USER, name="s", scopes=["stats:read"])
+    token, _ = ak.issue_api_key(user_id=USER, name="s", scopes=["stats:read"])
     out, is_error = call_tool(
         app_client, "cost_over_time", {"org": org, "slug": made["slug"]}, token
     )
@@ -845,10 +845,10 @@ def test_cost_over_time_reads_the_report_a_plan_run_wrote(app_client, org):
 def test_respondents_over_time_is_empty_before_any_plan_run(app_client, org):
     """Empty, not 404 -- and the description is what has to say that the
     difference between "no report yet" and "nobody answered" is invisible."""
-    writer, _ = generate_api_token(user_id=USER, name="w", scopes=["studies:write"])
+    writer, _ = ak.issue_api_key(user_id=USER, name="w", scopes=["studies:write"])
     made, _ = call_tool(app_client, "create_study", {"org": org, "name": "HPV"}, writer)
 
-    token, _ = generate_api_token(user_id=USER, name="s", scopes=["stats:read"])
+    token, _ = ak.issue_api_key(user_id=USER, name="s", scopes=["stats:read"])
     out, is_error = call_tool(
         app_client, "respondents_over_time", {"org": org, "slug": made["slug"]}, token
     )
@@ -860,10 +860,10 @@ def test_respondents_over_time_is_empty_before_any_plan_run(app_client, org):
 def test_study_errors_is_empty_for_a_study_with_no_events(app_client, org):
     """`[]` is the answer, not an error -- and it is not evidence of health:
     only swoosh writes these events, and they age out after 90 minutes."""
-    writer, _ = generate_api_token(user_id=USER, name="w", scopes=["studies:write"])
+    writer, _ = ak.issue_api_key(user_id=USER, name="w", scopes=["studies:write"])
     made, _ = call_tool(app_client, "create_study", {"org": org, "name": "HPV"}, writer)
 
-    token, _ = generate_api_token(user_id=USER, name="o", scopes=["optimize:read"])
+    token, _ = ak.issue_api_key(user_id=USER, name="o", scopes=["optimize:read"])
     out, is_error = call_tool(
         app_client, "study_errors", {"org": org, "slug": made["slug"]}, token
     )
@@ -873,7 +873,7 @@ def test_study_errors_is_empty_for_a_study_with_no_events(app_client, org):
 
 
 def _make_study(app_client, org, name="HPV"):
-    writer, _ = generate_api_token(user_id=USER, name=f"w-{name}", scopes=["*"])
+    writer, _ = ak.issue_api_key(user_id=USER, name=f"w-{name}", scopes=["*"])
     made, is_error = call_tool(
         app_client, "create_study", {"org": org, "name": name}, writer
     )
@@ -904,7 +904,7 @@ def test_study_errors_serialises_its_timestamps_the_way_the_wire_does(app_client
         (_study_id(org, slug),),
     )
 
-    token, _ = generate_api_token(user_id=USER, name="o", scopes=["optimize:read"])
+    token, _ = ak.issue_api_key(user_id=USER, name="o", scopes=["optimize:read"])
     out, is_error = call_tool(
         app_client, "study_errors", {"org": org, "slug": slug}, token
     )
@@ -932,7 +932,7 @@ def test_ad_attributions_comes_back_as_a_table_over_mcp(app_client, org):
         (_study_id(org, slug), json.dumps({"gender": "women"})),
     )
 
-    token, _ = generate_api_token(user_id=USER, name="r", scopes=["responses:read"])
+    token, _ = ak.issue_api_key(user_id=USER, name="r", scopes=["responses:read"])
     out, is_error = call_tool(
         app_client, "ad_attributions", {"org": org, "slug": slug}, token
     )
@@ -963,7 +963,7 @@ def test_current_data_comes_back_over_mcp(app_client, org):
         ]
     )
 
-    token, _ = generate_api_token(user_id=USER, name="o2", scopes=["optimize:read"])
+    token, _ = ak.issue_api_key(user_id=USER, name="o2", scopes=["optimize:read"])
     with patch("adopt.server.server.fetch_current_data") as m:
         m.return_value = df
         out, is_error = call_tool(
@@ -990,7 +990,7 @@ def test_copy_study_from_writes_through_mcp(app_client, org):
     )
     assert not is_error, pushed
 
-    token, _ = generate_api_token(user_id=USER, name="cw", scopes=["studies:write"])
+    token, _ = ak.issue_api_key(user_id=USER, name="cw", scopes=["studies:write"])
     copied, is_error = call_tool(
         app_client,
         "copy_study_from",
@@ -1015,7 +1015,7 @@ def test_copy_study_from_writes_through_mcp(app_client, org):
 def test_a_studies_read_key_cannot_call_recruitment_stats(app_client, org):
     """`stats` is its own resource, and `studies:read` does not imply it. The
     error names the scope so an agent can say what to ask a human for."""
-    token, _ = generate_api_token(user_id=USER, name="ro", scopes=["studies:read"])
+    token, _ = ak.issue_api_key(user_id=USER, name="ro", scopes=["studies:read"])
 
     message, is_error = call_tool(
         app_client, "recruitment_stats", {"org": org, "slug": "anything"}, token
@@ -1035,7 +1035,7 @@ def test_strata_progress_through_mcp_with_a_stats_key(app_client, org):
     """
     import json as _json
 
-    writer, _ = generate_api_token(user_id=USER, name="w2", scopes=["studies:write"])
+    writer, _ = ak.issue_api_key(user_id=USER, name="w2", scopes=["studies:write"])
     made, is_error = call_tool(
         app_client, "create_study", {"org": org, "name": "Strata"}, writer
     )
@@ -1062,7 +1062,7 @@ def test_strata_progress_through_mcp_with_a_stats_key(app_client, org):
         ),
     )
 
-    token, _ = generate_api_token(user_id=USER, name="stats", scopes=["stats:read"])
+    token, _ = ak.issue_api_key(user_id=USER, name="stats", scopes=["stats:read"])
     payload, is_error = call_tool(
         app_client, "strata_progress", {"org": org, "slug": made["slug"]}, token
     )
@@ -1084,12 +1084,12 @@ def test_strata_progress_is_a_404_before_any_plan_has_run(app_client, org):
     """The answer a configured-but-never-planned study gives, and the reason
     it is not `{"data": []}`: an agent has to be able to tell "no plan has run"
     from "the plan allocated nothing"."""
-    token, _ = generate_api_token(user_id=USER, name="rw2", scopes=["studies:write"])
+    token, _ = ak.issue_api_key(user_id=USER, name="rw2", scopes=["studies:write"])
     made, _ = call_tool(
         app_client, "create_study", {"org": org, "name": "Fresh"}, token
     )
 
-    stats, _ = generate_api_token(user_id=USER, name="s2", scopes=["stats:read"])
+    stats, _ = ak.issue_api_key(user_id=USER, name="s2", scopes=["stats:read"])
     message, is_error = call_tool(
         app_client, "strata_progress", {"org": org, "slug": made["slug"]}, stats
     )
@@ -1102,7 +1102,7 @@ def test_strata_progress_is_a_404_before_any_plan_has_run(app_client, org):
 def test_strata_progress_history_is_bounded_in_process_too(app_client, org):
     """`Query(ge=1, le=200)` never runs on this transport; the handler's own
     check is what answers."""
-    token, _ = generate_api_token(user_id=USER, name="s3", scopes=["stats:read"])
+    token, _ = ak.issue_api_key(user_id=USER, name="s3", scopes=["stats:read"])
 
     message, is_error = call_tool(
         app_client,
@@ -1117,7 +1117,7 @@ def test_strata_progress_history_is_bounded_in_process_too(app_client, org):
 
 def test_a_studies_key_cannot_read_strata_progress_through_mcp(app_client, org):
     """Per-stratum spend is a `stats` read on both front doors."""
-    token, _ = generate_api_token(user_id=USER, name="ro2", scopes=["studies:read"])
+    token, _ = ak.issue_api_key(user_id=USER, name="ro2", scopes=["studies:read"])
 
     message, is_error = call_tool(
         app_client, "strata_progress", {"org": org, "slug": "anything"}, token
@@ -1130,7 +1130,7 @@ def test_a_studies_key_cannot_read_strata_progress_through_mcp(app_client, org):
 def test_a_read_only_key_can_discover_but_a_meta_key_cannot(app_client, org):
     """`meta:read` reads the researcher's Meta estate; it has no business
     enumerating vlab's own orgs. The error names the scope to ask for."""
-    token, _ = generate_api_token(user_id=USER, name="m", scopes=["meta:read"])
+    token, _ = ak.issue_api_key(user_id=USER, name="m", scopes=["meta:read"])
 
     message, is_error = call_tool(app_client, "list_orgs", {}, token)
 

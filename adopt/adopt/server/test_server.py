@@ -430,8 +430,8 @@ def test_api_key_creation_and_use(verify_mock):
     verify_mock.return_value = {"sub": user_id}
     org_id, headers = _user_and_study_setup()
 
-    req_data = {"name": "foo-name"}
-    res = client.post("/users/api-key", headers=headers, json=req_data)
+    req_data = {"name": "foo-name", "scopes": ["studies:write"]}
+    res = client.post("/users/api-keys", headers=headers, json=req_data)
 
     assert res.status_code == 201
     res_data = res.json()

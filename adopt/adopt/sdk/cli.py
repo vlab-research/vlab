@@ -1768,10 +1768,9 @@ def keys() -> None:
 def keys_list(ctx: click.Context, as_json: bool) -> None:
     """Your live API keys. Needs `auth:read`.
 
-    Keys minted before the 2026-09-04 hardening are NOT listed: nothing was
-    ever stored for them, so there is nothing to list. They are also permanent
-    and unrestricted. If you were handed a key before that date, ask for a
-    reissued one -- nothing you can do makes the old one expire.
+    Revoked keys are not listed; a key that should not live out its fixed
+    365 days gets revoked, not shortened. There is no "unrestricted" line
+    anymore -- every key carries explicit scopes, `*` being full access.
     """
     body = get_client(ctx).list_api_keys()
 
@@ -1781,7 +1780,7 @@ def keys_list(ctx: click.Context, as_json: bool) -> None:
 
     rows = body.get("keys") or []
     for row in rows:
-        scopes = ",".join(row.get("scopes") or []) or "(unrestricted)"
+        scopes = ",".join(row.get("scopes") or []) or "(none)"
         flag = " EXPIRED" if row.get("expired") else ""
         click.echo(
             # `or ""` on every field: a format spec applied to None is a
@@ -1793,13 +1792,6 @@ def keys_list(ctx: click.Context, as_json: bool) -> None:
     click.echo("")
     click.echo(f"{len(rows)} key(s).")
 
-    legacy = body.get("legacy_revocations") or []
-    if legacy:
-        click.echo(
-            f"{len(legacy)} legacy name tombstone(s): "
-            + ", ".join(str(r.get("name")) for r in legacy)
-        )
-
 
 @keys.command("revoke")
 @click.argument("key_id")
@@ -1808,7 +1800,7 @@ def keys_list(ctx: click.Context, as_json: bool) -> None:
 @auth_options
 @click.pass_context
 def keys_revoke(ctx: click.Context, key_id: str, yes: bool, as_json: bool) -> None:
-    """Revoke a key by its id (the `jti` from the mint response). Needs `auth:write`.
+    """Revoke a key by its public id (`vlab_…`). Needs `auth:write`.
 
     404 means it is not one of YOUR live keys -- never 403, so this cannot be
     used to find out whether someone else's key exists.

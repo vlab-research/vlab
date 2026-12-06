@@ -916,14 +916,13 @@ class VlabClient:
     def list_api_keys(self) -> Dict[str, Any]:
         """`GET /users/api-keys`. Needs `auth:read`.
 
-        Returns `{keys: [...], legacy_revocations: [...]}`. Keys minted before
-        the 2026-09-04 hardening are not listed at all: nothing was ever stored
-        for them, so there is nothing to list.
+        Returns `{keys: [...]}`. Revoked keys are behind `include_revoked`.
+        Never returns a token: vlab stores only its hash.
         """
         return self._data("GET", "/users/api-keys")
 
     def revoke_api_key(self, key_id: str) -> None:
-        """`DELETE /users/api-keys/{id}`, where `id` is the `jti`. Needs `auth:write`.
+        """`DELETE /users/api-keys/{public id}`. Needs `auth:write`.
 
         204 on success, 404 if the id is not one of *your* live keys -- never
         403, so it cannot be used to probe for someone else's key. The revoking

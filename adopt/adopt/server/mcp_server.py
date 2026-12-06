@@ -429,9 +429,15 @@ class InProcessBackend:
 
     @_wire_errors
     async def revoke_api_key(self, key_id: str) -> None:
-        from .api_keys import revoke_api_key
+        from .api_keys import revoke_key_for_user
 
-        await revoke_api_key(key_id, self.user)
+        # The MCP transport authenticates the caller before any tool runs, but
+        # does not see a dashboard session distinct from a key any better than
+        # the key itself does, so the audit trail records the tool, not a guess
+        # at who drove it.
+        found = revoke_key_for_user(self.user.user_id, key_id, actor="dashboard")
+        if not found:
+            raise HTTPException(status_code=404, detail="No such API key")
 
 
 def _field_errors(exc: Exception) -> Any:
