@@ -15,9 +15,9 @@ db:
   host: gbv-cockroachdb-public   # the shared cluster's public service in vprod
   port: 26257
   name: vlab                     # database within the cluster
-  # verify-full, not disable: the secure cluster rejects password auth over
-  # plaintext connections. The CA below is the one the gbv-created
-  # statefulset's nodes present.
+  # verify-full, not require: the cluster rejects password auth over plaintext
+  # connections, and an unverified tunnel is not worth having when the CA is
+  # one Secret away. The CA below is the one the gbv statefulset's nodes present.
   sslmode: verify-full
   user: vlab                     # application user with ALL on the vlab database
   passwordSecret:                # Secret holding that user's password
