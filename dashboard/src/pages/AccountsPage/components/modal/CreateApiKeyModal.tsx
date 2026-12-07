@@ -2,14 +2,20 @@ import React, { Fragment, useState } from 'react';
 import { Dialog, Transition } from '@headlessui/react';
 import PrimaryButton from '../../../../components/PrimaryButton';
 
-// The scope presets the plan fixes for the create flow. "Full access" is an
-// explicit '*' that the table badges, not an omission.
+// The scope presets for the create flow. "Full access" is an explicit '*' that
+// the table badges, not an omission. The agent preset runs recruitment
+// end-to-end: writing the recruitment conf already decides what the optimizer
+// will spend a few hours later, so optimize:write is included rather than
+// pretending a study-only key cannot spend money.
 const PRESETS = [
   {
     id: 'agent',
-    label: 'Agent — author a study',
-    scopes: ['studies:write', 'stats:read', 'responses:read'],
-    description: 'Write study configuration, read progress and results.',
+    label: 'Agent — manage recruitment',
+    scopes: ['studies:write', 'stats:read', 'responses:read', 'meta:read', 'optimize:write'],
+    description:
+      'Write every conf, read progress and results, read the Meta ' +
+      'estate, and run the optimizer — including launching ads and ' +
+      'spending money. Cannot manage API keys.',
   },
   {
     id: 'readonly',

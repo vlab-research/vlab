@@ -78,11 +78,12 @@ specification and do not call those routes.
 POST /users/api-keys
 Authorization: Bearer <Auth0 access token, or an API key scoped auth:write>
 { "name": "hpv-agent",
-  "scopes": ["studies:write", "meta:read", "optimize:read"] }
+  "scopes": ["studies:write", "stats:read", "responses:read",
+             "meta:read", "optimize:write"] }
 
 201 { "data": { "name": "hpv-agent", "id": "k7Q2mX9a",
                 "token": "vlab_k7Q2mX9a_<44 chars>",
-                "scopes": ["studies:write", "meta:read", "optimize:read"],
+                "scopes": ["studies:write", "stats:read", "responses:read", "meta:read", "optimize:write"],
                 "expires_at": "2027-12-06T…+00:00" } }
 ```
 
@@ -179,10 +180,17 @@ closed**: a scoped key on a path the table above does not classify is
 `403 {"detail": "This API key is not scoped for <path>"}`, even if the route
 would otherwise accept it. A scoped key on a classified path it lacks is
 `403 {"detail": "This API key is not scoped for studies:write"}`. Full-access
-(`["*"]`) keys and Auth0 sessions never see either. For an agent authoring a study, the useful
-grant is `["studies:write", "meta:read", "optimize:read"]`: read Meta for the
-ad account, template targeting and creative blob, write every section, run the
-plan endpoint, and be unable to launch ads, read respondents, or mint keys.
+(`["*"]`) keys and Auth0 sessions never see either. For an agent managing a
+study, the useful grant is
+`["studies:write", "stats:read", "responses:read", "meta:read", "optimize:write"]`:
+read Meta for the ad account, template targeting and creative blob, write
+every section, run the optimizer end-to-end -- and never mint keys. Be honest
+about what `optimize:write` means: a study-only key can already decide what the
+optimizer will spend a few hours later by writing the recruitment conf, so
+keeping `optimize:write` off does not make a key unable to spend money -- it
+only stops the key from driving or halting the optimizer directly. What is
+genuinely withheld from an agent key is `auth` (key management) and writing
+to Meta through a proxy route (none exists yet).
 
 Narrowing an existing key no longer needs a SQL edit —
 `PATCH /users/api-keys/{public id}` (narrow-only) is above.
@@ -1637,9 +1645,9 @@ Everything else is the agent's.
    it for every subsequent call. (The dashboard still uses the Go route; the
    two derive identical slugs.)
 
-3. **A human mints you an API key** (see Authentication — ask for
-   `["studies:write", "meta:read", "optimize:read"]` unless you need to launch
-   ads). The `org_id` you can now find yourself: `GET /orgs` (§2.3), which
+3. **A human mints you an API key** (see Authentication — the usual agent
+   grant is `["studies:write", "stats:read", "responses:read", "meta:read",
+   "optimize:write"]`). The `org_id` you can now find yourself: `GET /orgs` (§2.3), which
    needs only `studies:read`, and then `GET /{org_id}/studies` for the slugs
    already there. Until adopt v0.1.88 there was no such route and the id had to
    be handed to you — the Go service's `POST /users` returns them
@@ -2298,10 +2306,13 @@ Error executing tool apply_instruction: This API key is not scoped for
 optimize:write, which apply_instruction needs. Its scopes are: studies:read
 ```
 
-A sensible key for an authoring agent is
-`["studies:write", "meta:read", "optimize:read"]` — it can build, check and
-plan a study, and cannot launch an ad. Add `optimize:write` only when you mean
-to let it spend money.
+A sensible key for an agent managing a study is
+`["studies:write", "stats:read", "responses:read", "meta:read",
+"optimize:write"]` — it can build, check and plan a study, read progress, and
+run the optimizer end-to-end. It cannot mint keys, and no writing to Meta
+exists for it to do. (A narrower key without `optimize:write` is not a
+spend-proof key: writing the recruitment conf already decides what the
+scheduled optimizer will spend a few hours later.)
 
 ### Known gaps
 

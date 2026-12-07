@@ -33,16 +33,7 @@ const AcccountsPage: React.FC<any> = () => {
   const [open, setOpen] = useState(false);
 
   return (
-    <PageLayout
-      title={'Access'}
-      topRightElements={
-        <NewAccountButton
-          open={open}
-          setOpen={setOpen}
-          testId="new-account-button"
-        />
-      }
-    >
+    <PageLayout title={'Access'}>
       <PageContent open={open} setOpen={setOpen} />
     </PageLayout>
   );
@@ -184,15 +175,34 @@ const PageContent: React.FC<PageContentProps> = ({ open, setOpen }) => {
         onRevoke={handleRevokeKey}
       />
 
-      {isLoading ? (
-        <AccountListSkeleton number={accounts.length} />
-      ) : (
-        <AccountList
-          accounts={accounts}
-          deleteAccount={deleteAccount}
-          updateAccount={createOrUpdateAccount}
-        ></AccountList>
-      )}
+      <section className="mb-8" data-testid="connected-services-card">
+        <div className="flex items-center justify-between mb-3">
+          <div>
+            <h2 className="text-lg font-medium text-gray-900">
+              Connected services
+            </h2>
+            <p className="text-sm text-gray-500">
+              Credentials vlab uses to reach your survey and advertising
+              accounts.
+            </p>
+          </div>
+          <NewAccountButton
+            open={open}
+            setOpen={setOpen}
+            testId="new-account-button"
+          />
+        </div>
+
+        {isLoading ? (
+          <AccountListSkeleton number={accounts.length} />
+        ) : (
+          <AccountList
+            accounts={accounts}
+            deleteAccount={deleteAccount}
+            updateAccount={createOrUpdateAccount}
+          ></AccountList>
+        )}
+      </section>
 
       <CreateAccountModal
         open={open}

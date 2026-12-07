@@ -176,7 +176,9 @@ READ_METHODS = ("GET", "HEAD", "OPTIONS")
 # should not, by that fact alone, become a window onto the researcher's whole
 # Meta estate. Only `meta:read` exists in practice — the proxy is read-only by
 # construction — but `meta:write` is expressible so that a future write proxy
-# does not have to re-cut the vocabulary.
+# does not have to re-cut the vocabulary (Linear VIR-146 is that
+# investigation: a Meta write proxy so keys can create template campaigns
+# and other Meta objects through vlab).
 #
 # `auth` is key management and is NEVER implicitly granted: a scoped key that
 # could mint an unscoped one is not scoped at all.

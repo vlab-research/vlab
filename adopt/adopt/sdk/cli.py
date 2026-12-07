@@ -124,9 +124,12 @@ def get_client(ctx: click.Context) -> VlabClient:
         raise click.ClickException(
             "No API key. Set VLAB_API_KEY, or pass --api-key.\n"
             "A human has to mint the first one: it needs an Auth0 login, from "
-            "the dashboard's Accounts page. Ask for scopes "
-            '["studies:write", "meta:read", "optimize:read"] unless you need '
-            "to launch ads."
+            "the dashboard's Access page. The usual grant for an agent running "
+            "a study is "
+            '["studies:write", "stats:read", "responses:read", '
+            '"meta:read", "optimize:write"] -- it can spend money (including '
+            'via the optimizer, which runs on a schedule), but never mint '
+            "keys."
         )
 
     obj["client"] = VlabClient(api_key=obj["api_key"], base_url=obj["api_url"])

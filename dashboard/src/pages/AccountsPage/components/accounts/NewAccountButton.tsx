@@ -18,10 +18,11 @@ const NewAccountButton: React.FC<NewAccountButtonProps> = ({
   return (
     <PrimaryButton
       leftIcon="PlusCircleIcon"
+      size="200"
       testId={testId}
       onClick={(e: any) => onClick(e)}
     >
-      Add Account
+      New account
     </PrimaryButton>
   );
 };

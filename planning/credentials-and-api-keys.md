@@ -175,9 +175,12 @@ nothing but buys nothing); the nav item is renamed
 
 - Sorted with problems first: full-access, expiring < 14 d, unused > 30 d,
   revoked-hidden-by-default (text toggle to reveal, dimmed, no actions).
-- **Create** modal: name, scope presets ("Agent — author a study"
-  (studies, stats, responses), "Read-only" (studies:read, stats:read),
-  "Custom…", "Full access — not recommended"). Expiry is not chosen —
+- **Create** modal: name, scope presets ("Agent — manage recruitment"
+  (studies:write, stats:read, responses:read, meta:read, optimize:write — the
+  2026-12-07 revision: the optimizer runs on a schedule anyway, so a
+  study-write key already decides spend, and pretending otherwise was
+  misleading), "Read-only" (studies:read, stats:read), "Custom…", "Full
+  access — not recommended"). Expiry is not chosen —
   the modal states the fixed life ("works for 365 days") and links
   rotate/revoke as the way to shorten it.
 - **Reveal** modal: monospace key, Copy button, "This is the only time
