@@ -1,4 +1,5 @@
 import json
+import logging
 import random
 import re
 from datetime import datetime
@@ -23,6 +24,7 @@ from .marketing import (
     adset_instructions,
     ad_ref_token,
     adset_promoted_object,
+    add_users_to_audience,
     create_ad,
     create_creative,
     creative_metadata,
@@ -106,6 +108,13 @@ def test_manage_aud_creates_basic_aud_if_doesnt_exist():
     ]
 
 
+PSID = "1234567890123456"
+PSID2 = "98765432109876543"
+PHONE = "+234-801-234-5678"
+PHONE_DIGITS = "2348012345678"
+PHONE2 = "2347012345678"
+
+
 def _update_instruction(id_=140892):
     return Instruction(
         "custom_audience",
@@ -115,7 +124,7 @@ def _update_instruction(id_=140892):
                 "schema": ["PAGEUID"],
                 "is_raw": True,
                 "page_ids": ["page"],
-                "data": [["bar"]],
+                "data": [[PSID]],
             },
             "session": {
                 "session_id": id_,
@@ -128,8 +137,43 @@ def _update_instruction(id_=140892):
     )
 
 
+def _add_users_instruction(
+    aud_id, schema, users, id_=140892, page_ids=None, batch_seq=1, last_batch_flag=True
+):
+    payload = {"schema": [schema], "is_raw": True}
+    if page_ids is not None:
+        payload["page_ids"] = page_ids
+    payload["data"] = [[u] for u in users]
+
+    return Instruction(
+        "custom_audience",
+        "add_users",
+        {
+            "payload": payload,
+            "session": {
+                "session_id": id_,
+                "batch_seq": batch_seq,
+                "last_batch_flag": last_batch_flag,
+                "estimated_num_total": len(users),
+            },
+        },
+        aud_id,
+    )
+
+
 def test_manage_aud_updates_basic_aud_if_exists():
     random.seed(1)
+    old = [
+        _adobject({"id": "foo", "name": "foo", "description": "bar"}, CustomAudience)
+    ]
+
+    aud = Audience(name="foo", page_ids=["page"], users=[PSID])
+
+    instructions = manage_aud(old, aud)
+    assert instructions == [_update_instruction()]
+
+
+def test_manage_aud_skips_update_when_no_user_is_classifiable(caplog):
     old = [
         _adobject({"id": "foo", "name": "foo", "description": "bar"}, CustomAudience)
     ]
@@ -137,7 +181,130 @@ def test_manage_aud_updates_basic_aud_if_exists():
     aud = Audience(name="foo", page_ids=["page"], users=["bar"])
 
     instructions = manage_aud(old, aud)
-    assert instructions == [_update_instruction()]
+    assert instructions == []
+    assert "no classifiable user ids" in caplog.text
+
+
+def test_add_users_all_psids_sends_pageuid(caplog):
+    random.seed(1)
+
+    with caplog.at_level(logging.WARNING):
+        instructions = add_users_to_audience(["page"], "aud1", [PSID, PSID2])
+
+    assert instructions == [
+        _add_users_instruction("aud1", "PAGEUID", [PSID, PSID2], page_ids=["page"])
+    ]
+    assert caplog.text == ""
+
+
+# A WhatsApp-only audience: every id is a phone number, so the whole batch
+# must go as ONE PHONE-schema usersreplace call.
+def test_add_users_all_phones_sends_phone_without_page_ids(caplog):
+    random.seed(1)
+
+    instructions = add_users_to_audience(["page"], "aud1", [PHONE, PHONE2])
+
+    assert instructions == [
+        _add_users_instruction("aud1", "PHONE", [PHONE_DIGITS, PHONE2])
+    ]
+    payload = instructions[0].params["payload"]
+    assert "page_ids" not in payload
+    assert instructions[0].params["session"]["estimated_num_total"] == 2
+    assert caplog.text == ""
+
+
+def test_add_users_mixed_majority_psid_sends_only_pageuid(caplog):
+    random.seed(1)
+
+    with caplog.at_level(logging.WARNING):
+        instructions = add_users_to_audience(
+            ["page"], "aud1", [PSID, PSID2, PHONE]
+        )
+
+    assert instructions == [
+        _add_users_instruction("aud1", "PAGEUID", [PSID, PSID2], page_ids=["page"])
+    ]
+    data = instructions[0].params["payload"]["data"]
+    assert [[PHONE]] not in data
+    assert [[PHONE_DIGITS]] not in data
+    assert "mixed id shapes" in caplog.text
+    assert "aud1" in caplog.text
+
+
+def test_add_users_mixed_majority_phone_sends_only_phone(caplog):
+    random.seed(1)
+
+    instructions = add_users_to_audience(["page"], "aud1", [PHONE, PHONE2, PSID])
+
+    assert instructions == [
+        _add_users_instruction("aud1", "PHONE", [PHONE_DIGITS, PHONE2])
+    ]
+    payload = instructions[0].params["payload"]
+    assert "page_ids" not in payload
+    assert [PSID] not in payload["data"]
+
+
+def test_add_users_mixed_tie_keeps_psids():
+    random.seed(1)
+
+    instructions = add_users_to_audience(["page"], "aud1", [PSID, PHONE])
+
+    assert len(instructions) == 1
+    assert instructions[0].params["payload"]["schema"] == ["PAGEUID"]
+    assert instructions[0].params["payload"]["data"] == [[PSID]]
+
+
+def test_add_users_skips_unclassifiable_ids(caplog):
+    random.seed(1)
+    fifteen = "123456789012345"
+
+    with caplog.at_level(logging.WARNING):
+        instructions = add_users_to_audience(
+            ["page"], "aud1", [fifteen, "bar", PSID]
+        )
+
+    assert instructions == [
+        _add_users_instruction("aud1", "PAGEUID", [PSID], page_ids=["page"])
+    ]
+    data = instructions[0].params["payload"]["data"]
+    assert [fifteen] not in data
+    assert ["bar"] not in data
+    assert "skipping 2 user id(s)" in caplog.text
+
+
+def test_add_users_all_unclassifiable_emits_nothing(caplog):
+    random.seed(1)
+
+    with caplog.at_level(logging.WARNING):
+        instructions = add_users_to_audience(
+            ["page"], "aud1", ["123456789012345", "bar", ""]
+        )
+
+    assert instructions == []
+    assert "no classifiable user ids" in caplog.text
+
+
+def test_add_users_estimated_num_total_counts_only_selected_group(caplog):
+    random.seed(1)
+    psids = [str(10**15 + i) for i in range(1_001)]  # 16-digit PSIDs
+
+    with caplog.at_level(logging.WARNING):
+        instructions = add_users_to_audience(
+            ["page"], "aud1", psids + [PHONE]
+        )
+
+    assert len(instructions) == 2
+    first, second = instructions
+    assert first.params["session"]["batch_seq"] == 1
+    assert first.params["session"]["last_batch_flag"] is False
+    assert second.params["session"]["batch_seq"] == 2
+    assert second.params["session"]["last_batch_flag"] is True
+    for i in instructions:
+        assert i.params["session"]["estimated_num_total"] == 1_001
+        assert i.params["payload"]["schema"] == ["PAGEUID"]
+    all_data = [row for i in instructions for row in i.params["payload"]["data"]]
+    assert len(all_data) == 1_001
+    assert [PHONE_DIGITS] not in all_data
 
 
 def test_manage_aud_creates_lookalike_with_lookalike_and_lookalike_does_not_exist_and_origin():

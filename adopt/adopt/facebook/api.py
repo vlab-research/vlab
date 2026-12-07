@@ -14,6 +14,16 @@ logging.getLogger("backoff").addHandler(logging.StreamHandler())
 
 INTERVAL = 5 * 60
 
+# Bounded, not infinite: one Graph call stuck on a retryable error would
+# otherwise hold its cron run open indefinitely, and -- with
+# concurrencyPolicy: Forbid in the cronjob -- starve every later schedule of
+# that run too. Five tries at the constant INTERVAL is ~20 minutes worst case:
+# long enough to wait out a Meta blip or a short throttle, short enough that
+# a persistently failing call surfaces as an error instead of a silent hang.
+# Cron instructions are recomputed from scratch each run and audiences are
+# full replaces, so giving up on a call mid-run is safe.
+MAX_TRIES = 5
+
 # Graph error code 17, "User request limit reached": Meta is throttling the
 # whole ad account, and the only cure is to wait.
 RATE_LIMIT_CODE = 17
@@ -114,7 +124,11 @@ class UsageLoggingApi(FacebookAdsApi):
 
 
 @backoff.on_exception(
-    backoff.constant, FacebookRequestError, interval=INTERVAL, giveup=fatal_code
+    backoff.constant,
+    FacebookRequestError,
+    interval=INTERVAL,
+    max_tries=MAX_TRIES,
+    giveup=fatal_code,
 )
 def call(fn, *args, **kwargs):
     res = fn(**kwargs)

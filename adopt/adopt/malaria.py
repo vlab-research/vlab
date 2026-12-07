@@ -40,6 +40,7 @@ from .study_conf import (
     missing_targeting_variables,
     thins_its_ref_without_reading_the_mapping,
 )
+from .study_events import NODE_CUSTOM_AUDIENCE, record_audience_sync_outcome
 
 logging.basicConfig(level=logging.INFO)
 
@@ -200,8 +201,13 @@ def heal_ad_attributions(
 
 def run_instructions(
     instructions: Sequence[Instruction], state: FacebookState, db_conf: DBConf
-):
+) -> List[Instruction]:
     """Execute instructions against Facebook. Writes nothing to the database.
+
+    Returns the instructions that failed. Both crons recompute everything
+    each run, so callers need the failures only to say something about them
+    (the audience cron reports them in study_run_events), never to retry
+    them.
 
     `db_conf` is unused and kept only so the signature does not churn its
     callers. It used to write ad_attributions rows here, from ids Facebook
@@ -209,11 +215,29 @@ def run_instructions(
     """
     updater = GraphUpdater(state)
     logging.info(f"Executing {len(instructions)} instruction(s)")
+    failed: List[Instruction] = []
+    # One instruction is one audience (or one ad). An instruction that fails
+    # must not take the rest with it: the ads and audience crons recompute
+    # every instruction from scratch each run, and audience updates are full
+    # replaces, so whatever this run skips simply lands on the next one. See
+    # also `run_updates`, which isolates the same way one level up, per study.
     for i in instructions:
         logging.info(
             f"Executing: {i.node}/{i.action} id={i.id} params={i.params}"
         )
-        logging.info(updater.execute(i))
+        try:
+            logging.info(updater.execute(i))
+        # BaseException, not Exception: InstructionError subclasses it, so
+        # that a bad id can abort a lazy generator -- and would sail straight
+        # through an `except Exception` here.
+        except BaseException:
+            logging.exception(
+                f"Instruction failed, continuing with the remaining ones: "
+                f"{i.node}/{i.action} id={i.id} params={i.params}"
+            )
+            failed.append(i)
+
+    return failed
 
 
 def warn_on_incomplete_targeting(study: StudyConf) -> None:
@@ -528,7 +552,7 @@ def run_updates(fn: AdoptJob) -> None:
                 i.node == "ad" and i.action == "create" for i in instructions
             )
 
-            run_instructions(instructions, state, db_conf)
+            failures = run_instructions(instructions, state, db_conf)
 
             # Heal again if this run made ads. The heal at the top of
             # update_ads_for_campaign ran before them, so without this their
@@ -543,8 +567,23 @@ def run_updates(fn: AdoptJob) -> None:
             if made_ads:
                 heal_ad_attributions(study, fresh_state(study, env), db_conf)
 
-        except BaseException as e:
-            logging.error(f"Error updating campaign {s}. Error: {e}")
+            # Only the audience job emits custom_audience instructions, so
+            # their presence is what marks this pass as an audience run
+            # (run_updates serves the ads and recruitment crons too, which
+            # never emit them). A study's audience sync failing silently is
+            # otherwise invisible everywhere: the cron exits 0, uploads
+            # return success, and nothing reads the audiences' content back.
+            # These two checks are that alarm.
+            if any(i.node == NODE_CUSTOM_AUDIENCE for i in instructions):
+                record_audience_sync_outcome(
+                    study, state, db_conf, instructions, failures
+                )
+
+        except BaseException:
+            # Isolation, one level above run_instructions': one broken study
+            # must not starve the others of their run. logging.exception, not
+            # logging.error, so the stack trace lands in Loki.
+            logging.exception(f"Error updating study {s}")
 
 
 def update_audience() -> None:
@@ -697,8 +736,12 @@ def _add_aud(state, name) -> Optional[Dict[str, Any]]:
     try:
         return {"id": state.get_audience(name).get_id()}
     except StateNameError:
-        logging.info(
-            f"Could not find audience: {name}. Omitting the audience from targeting"
+        # A warning, not info: omitting an *excluded* audience silently
+        # un-excludes every member who already joined, and no other signal
+        # exists for that state -- the audience cron does not know this
+        # stratum targets it.
+        logging.warning(
+            f"Could not find audience: {name}. Omitting the audience from targeting."
         )
         return None
 

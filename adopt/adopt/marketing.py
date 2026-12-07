@@ -38,6 +38,7 @@ from .study_conf import (
     StudyConf,
     WebDestination,
     destination_type_for,
+    normalize_whatsapp_phone_number,
     ref_value,
 )
 
@@ -230,17 +231,86 @@ def create_custom_audience(name: str, desc: str) -> Instruction:
     return Instruction("custom_audience", "create", params, None)
 
 
+def _id_shape(user_id: str) -> Optional[str]:
+    """"psid", "phone", or None for ids that fit neither shape.
+
+    PSIDs observed in production studies are 16-17-digit numeric strings
+    (planning/ad-conversion-feedback/09-empirical-sparsity.md §8); WhatsApp
+    ids are bare phone numbers, 13 digits for Nigeria (234+10) and at most
+    14 in practice. 15 digits is ambiguous against E.164's maximum, so it is
+    refused rather than guessed. Punctuation such as a leading "+" is
+    stripped before classifying.
+    """
+    n = len(normalize_whatsapp_phone_number(user_id))
+    if n in (16, 17):
+        return "psid"
+    if 7 <= n <= 14:
+        return "phone"
+    return None
+
+
+def _split_users_by_shape(users: List[str]) -> Tuple[List[str], List[str], List[str]]:
+    psids, phones, skipped = [], [], []
+    for u in users:
+        shape = _id_shape(u)
+        if shape == "psid":
+            psids.append(u)
+        elif shape == "phone":
+            phones.append(u)
+        else:
+            skipped.append(u)
+    return psids, phones, skipped
+
+
 def add_users_to_audience(
     page_ids: list[str], aud_id: str, users: List[str]
 ) -> List[Instruction]:
-    params: Dict[str, Any] = {
-        "schema": ["PAGEUID"],
-        "is_raw": True,
-        "page_ids": page_ids,
-    }
+    psids, phones, skipped = _split_users_by_shape(users)
+
+    if skipped:
+        logging.warning(
+            f"audience {aud_id}: skipping {len(skipped)} user id(s) that are "
+            f"neither PSID-shaped (16-17 digits) nor phone-shaped "
+            f"(7-14 digits): {skipped[:5]}"
+        )
+
+    if not psids and not phones:
+        logging.warning(
+            f"audience {aud_id}: no classifiable user ids "
+            f"({len(skipped)} skipped); not scheduling an audience update"
+        )
+        return []
+
+    # usersreplace takes exactly one schema per call, and a second call while
+    # the audience is mid-update fails with non-retryable code 2650 (Meta
+    # masks a schema mix as transient error #2), so a mixed audience ships
+    # only its majority shape per run.
+    if psids and phones:
+        if len(phones) > len(psids):
+            selected, schema, dropped = phones, "PHONE", psids
+        else:
+            # Ties keep the PSIDs: an audience made through this path is
+            # always created against page_ids, i.e. as a PAGEUID audience.
+            selected, schema, dropped = psids, "PAGEUID", phones
+        logging.warning(
+            f"audience {aud_id}: mixed id shapes; sending {len(selected)} "
+            f"{schema} id(s) and skipping {len(dropped)} id(s) of the "
+            f"other shape"
+        )
+    elif psids:
+        selected, schema = psids, "PAGEUID"
+    else:
+        selected, schema = phones, "PHONE"
+
+    params: Dict[str, Any] = {"schema": [schema], "is_raw": True}
+    if schema == "PAGEUID":
+        params["page_ids"] = page_ids
+    else:
+        # PHONE values must be the bare E.164 digits, not the display form.
+        selected = [normalize_whatsapp_phone_number(u) for u in selected]
 
     session_id = random.randint(1, 1_000_000)
-    chunks = [(i + 1, chunk) for i, chunk in enumerate(split(users, 1_000))]
+    chunks = [(i + 1, chunk) for i, chunk in enumerate(split(selected, 1_000))]
     batches = len(chunks)
 
     return [
@@ -253,7 +323,7 @@ def add_users_to_audience(
                     "session_id": session_id,
                     "batch_seq": i,
                     "last_batch_flag": i == batches,
-                    "estimated_num_total": len(users),
+                    "estimated_num_total": len(selected),
                 },
             },
             aud_id,

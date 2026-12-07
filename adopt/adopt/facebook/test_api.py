@@ -4,7 +4,7 @@ from unittest.mock import Mock, patch
 import pytest
 from facebook_business.exceptions import FacebookRequestError
 
-from .api import FAIL_FAST, call, fail_fast, fatal_code, is_rate_limit
+from .api import FAIL_FAST, MAX_TRIES, call, fail_fast, fatal_code, is_rate_limit
 
 
 def _graph_error(code, subcode=None, user_msg=None):
@@ -58,6 +58,19 @@ def test_call_sleeps_and_retries_a_rate_limit_without_fail_fast():
 
     assert fn.call_count == 2
     sleep.assert_called_once()
+
+
+def test_call_gives_up_after_max_tries_instead_of_retrying_forever():
+    # A retryable error that never clears must fail the call, not hold the
+    # cron (and every later schedule, under concurrencyPolicy: Forbid) hostage.
+    fn = Mock(side_effect=_graph_error(2))
+
+    with patch("time.sleep") as sleep:
+        with pytest.raises(FacebookRequestError):
+            call(fn)
+
+    assert fn.call_count == MAX_TRIES
+    assert sleep.call_count == MAX_TRIES - 1
 
 
 def test_is_rate_limit_matches_code_17_only():

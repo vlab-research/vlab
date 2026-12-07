@@ -10,6 +10,12 @@ spec:
   concurrencyPolicy: Forbid
   jobTemplate:
     spec:
+      {{- if .activeDeadlineSeconds }}
+      activeDeadlineSeconds: {{ .activeDeadlineSeconds }}
+      {{- end }}
+      {{- if .backoffLimit }}
+      backoffLimit: {{ .backoffLimit }}
+      {{- end }}
       template:
         spec:
           restartPolicy: OnFailure

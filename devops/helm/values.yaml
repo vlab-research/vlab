@@ -70,6 +70,13 @@ cronjobs:
     args:
       - python
       - malaria_audience.py
+    # Must finish well inside its 4-hour period: concurrencyPolicy: Forbid
+    # parks every later schedule until this job exits, so a wedged run
+    # without a deadline stops every study's audience refresh. An audience
+    # update is a full replace recomputed each run, so whatever the run
+    # can't finish within the deadline is simply redone by the next one.
+    activeDeadlineSeconds: 3600
+    backoffLimit: 1
   - name: adopt-heal-reports
     schedule: "0 5 * * *"
     image:
