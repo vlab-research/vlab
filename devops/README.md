@@ -1,3 +1,18 @@
+## Deploying
+
+The chart in `devops/helm` is installed as release `vlab` in namespace `vprod`,
+from `devops/`:
+
+```
+helm upgrade vlab helm -f values/toixo-prod.yaml -n vprod
+```
+
+It refuses to render under any other release name. Release `gbv` in the same
+namespace is the Fly platform (CockroachDB, Kafka topics, replybot and the
+rest) and is deployed from the fly repo's `devops/vlab` chart, never from this
+one: upgrading `gbv` with this chart deletes every Fly resource it does not
+render.
+
 ## Databases
 
 We currently use [CockroachDB](1) as our database, In order to facilate our
