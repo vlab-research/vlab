@@ -46,6 +46,8 @@ export interface CreateApiKeyResponseData {
   name: string;
   id: string;
   token: string;
+  scopes: string[];
+  expires_at: string;
 }
 
 export type StudyConfData = GlobalFormData;

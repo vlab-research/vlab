@@ -722,7 +722,7 @@ def test_strata_progress_rejects_an_out_of_range_history(client, org):
 def test_list_api_keys(client, org):
     body = client.list_api_keys()
     assert body["keys"] == []
-    assert body["legacy_revocations"] == []
+    assert "legacy_revocations" not in body
 
 
 def test_revoking_a_key_that_is_not_yours_is_a_not_found_error(client):

@@ -31,6 +31,8 @@ VALUES
     'facebook',
     'Facebook',
     '{
-        "token": "supersecret"
+        "access_token": "supersecret",
+        "expires_in": 5184000,
+        "token_type": "bearer"
     }'
   );

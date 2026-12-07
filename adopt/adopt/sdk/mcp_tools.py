@@ -1216,23 +1216,27 @@ for _fn in (
 async def list_api_keys() -> Dict[str, Any]:
     """List the caller's live API keys. Needs `auth:read`.
 
-    Reads only; writes nothing. Never returns a token -- vlab does not store
-    them, only their ids.
+    Reads only; writes nothing. Never returns a token -- vlab stores only its
+    hash, so nothing to hand out exists after mint, and a caller that lost one
+    rotates or re-mints rather than asking this tool.
 
-    Keys minted before the 2026-09-04 hardening are NOT listed and cannot be:
-    nothing was ever persisted for them. They are also permanent and
-    unrestricted. If you hold one from before that date, ask for a reissued
-    key; nothing you can do makes the old one expire.
+    Each key carries `id` (the public id, in the token's `vlab_<id>_` prefix,
+    also what `revoke_api_key` takes), `name`, explicit `scopes` (full access
+    is listed as `*`, never implied), `created`, `last_used_at` (written at
+    most hourly), and `expires_at` -- a fixed 365 days from mint, so a key
+    that should not live that long gets revoked, not shortened.
+
+    Revoked keys are not listed; they stay in the audit trail only.
     """
     return await backend().list_api_keys()
 
 
 async def revoke_api_key(key_id: str) -> Dict[str, Any]:
-    """Revoke one API key by its id. Needs `auth:write`.
+    """Revoke one API key by its public id. Needs `auth:write`.
 
-    WRITES, IRREVERSIBLY: deleting the credentials row IS the revocation, and
-    there is no un-revoke. The id is the `jti` from the mint response, which
-    `list_api_keys` returns as `id`.
+    WRITES, IRREVERSIBLY: the key stops working and there is no un-revoke.
+    The id is the public id in the mint/rotate response, which `list_api_keys`
+    returns as `id`.
 
     A 404 means it is not one of YOUR live keys -- never a 403, so this cannot
     be used to find out whether someone else's key exists.

@@ -3,11 +3,10 @@ package storage
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"fmt"
+	"github.com/vlab-research/vlab/api/internal/types"
 	"strings"
 	"time"
-	"github.com/vlab-research/vlab/api/internal/types"
 )
 
 type AccountRepository struct {
@@ -37,7 +36,7 @@ func (r *AccountRepository) Create(
 
 	c, err := a.ConnectedAccount.MarshalCredentials()
 	if err != nil {
-		return handleCreateError(err, a)
+		return handleCreateError(err)
 	}
 
 	q := "INSERT INTO credentials (user_id, entity, key, details) VALUES ($1, $2, $3, $4)"
@@ -51,7 +50,7 @@ func (r *AccountRepository) Create(
 	)
 
 	if err != nil {
-		return handleCreateError(err, a)
+		return handleCreateError(err)
 	}
 
 	return nil
@@ -69,7 +68,7 @@ func (r *AccountRepository) Delete(
 		AND entity = $2 
 		AND key = $3
 		`
-	rows, err := r.db.ExecContext(
+	result, err := r.db.ExecContext(
 		ctx,
 		q,
 		a.UserID,
@@ -78,10 +77,13 @@ func (r *AccountRepository) Delete(
 	)
 
 	if err != nil {
-		return errors.New("Failed to delete credential")
+		if isForeignKeyViolation(err) {
+			return types.ErrAccountStillReferenced
+		}
+		return types.ErrAccountSaveFailed
 	}
 
-	rowsAffected, err := rows.RowsAffected()
+	rowsAffected, err := result.RowsAffected()
 
 	if rowsAffected == 0 {
 		return types.ErrAccountDoesNotExist
@@ -90,19 +92,27 @@ func (r *AccountRepository) Delete(
 	return err
 }
 
-func handleCreateError(e error, a types.Account) error {
-	if strings.Contains(e.Error(), "(SQLSTATE 23505)") {
-
-		return fmt.Errorf("%w: %s", types.ErrAccountAlreadyExists, a.AuthType)
-	}
-	return fmt.Errorf(
-		"A '%s' account with name '%s' already exists",
-		a.Name,
-		a.AuthType,
-	)
+func isUniqueViolation(e error) bool {
+	return strings.Contains(e.Error(), "SQLSTATE 23505")
 }
 
-// List is used to pull credentials from the database and map them to an account
+func isForeignKeyViolation(e error) bool {
+	return strings.Contains(e.Error(), "SQLSTATE 23503")
+}
+
+// Both the marshalling failure and the driver error are mapped onto one of
+// two sentinels: the caller learns that the name is taken, or that the write
+// failed — never which value collided or what the database said.
+func handleCreateError(e error) error {
+	if isUniqueViolation(e) {
+		return types.ErrAccountAlreadyExists
+	}
+	return types.ErrAccountSaveFailed
+}
+
+// List returns only what the management UI is allowed to see: the account's
+// public identity and when it was created. `details` is never selected, and
+// API-key rows (the adopt service's domain) are invisible to this route.
 func (r *AccountRepository) List(
 	ctx context.Context,
 	offset, limit int,
@@ -111,9 +121,10 @@ func (r *AccountRepository) List(
 	accounts := []types.Account{}
 
 	q := `
-		SELECT user_id, entity, key, details, created
+		SELECT user_id, entity, key, created
 		FROM credentials 
 		WHERE user_id = $3 
+		AND entity NOT IN ('api_token', 'api_token_revoked', 'api_key')
 		`
 	args := []any{offset, limit, userId}
 	if accType != "not set" {
@@ -130,8 +141,7 @@ func (r *AccountRepository) List(
 	for rows.Next() {
 		var userID, entity, key string
 		var created time.Time
-		var details []byte
-		if err := rows.Scan(&userID, &entity, &key, &details, &created); err != nil {
+		if err := rows.Scan(&userID, &entity, &key, &created); err != nil {
 			return nil, err
 		}
 		var authType = types.AccountType(entity)
@@ -141,9 +151,8 @@ func (r *AccountRepository) List(
 			UserID:   userID,
 			AuthType: authType,
 			Account: []byte(fmt.Sprintf(
-				`{"createdAt": "%s", "credentials": %s}`,
+				`{"createdAt": "%s"}`,
 				created,
-				details,
 			)),
 		})
 	}

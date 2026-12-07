@@ -1,4 +1,4 @@
-versionAdopt: &vadopt v0.1.99
+versionAdopt: &vadopt v0.1.100
 
 # Schema migrations. The pre-upgrade hook (devops/helm/templates/migrations.yaml)
 # runs this image's `migrate up` against the DB below before new pods roll.
@@ -7,7 +7,7 @@ versionAdopt: &vadopt v0.1.99
 # before this bump — cut it with `make release SERVICE=vlab-migrations VERSION=...`.
 migrations:
   image: ghcr.io/vlab-research/vlab-migrations
-  tag: v0.3.0
+  tag: v0.4.0
 
 # CockroachDB target for the migration hook. The vlab release borrows the gbv
 # release's cluster; that coupling is explicit here, not buried in a template.
@@ -15,11 +15,17 @@ db:
   host: gbv-cockroachdb-public   # the shared cluster's public service in vprod
   port: 26257
   name: vlab                     # database within the cluster
-  sslmode: require
+  # verify-full, not require: the cluster rejects password auth over plaintext
+  # connections, and an unverified tunnel is not worth having when the CA is
+  # one Secret away. The CA below is the one the gbv statefulset's nodes present.
+  sslmode: verify-full
   user: vlab                     # application user with ALL on the vlab database
   passwordSecret:                # Secret holding that user's password
     name: cockroach-users
     key: vlab
+  caSecret:                      # Secret holding the cluster CA, mounted for sslrootcert
+    name: gbv-cockroachdb-ca-secret
+    key: ca.crt
 
 env:
   - name: AUTH0_DOMAIN
@@ -46,7 +52,7 @@ services:
     replicaCount: 1
     image:
       repository: ghcr.io/vlab-research/vlab-dashboard-api
-      tag: v0.1.3
+      tag: v0.1.4
       pullPolicy: Always
     resources: {}
     ingress:
@@ -157,6 +163,13 @@ cronjobs:
     args:
       - python
       - malaria_audience.py
+    # Must finish well inside its 4-hour period: concurrencyPolicy: Forbid
+    # parks every later schedule until this job exits, so a wedged run
+    # without a deadline stops every study's audience refresh. An audience
+    # update is a full replace recomputed each run, so whatever the run
+    # can't finish within the deadline is simply redone by the next one.
+    activeDeadlineSeconds: 3600
+    backoffLimit: 1
   - name: adopt-heal-reports
     schedule: "0 5 * * *"
     image:

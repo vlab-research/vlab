@@ -31,6 +31,8 @@ def _reset_db():
                 "study_confs",  # depends on studies (has ON DELETE CASCADE but clean up anyway)
                 "studies",  # depends on users
                 "credentials",  # depends on users
+                "credential_events",  # depends on nothing, tracks all of the above
+                "api_keys",  # depends on users
                 "orgs_lookup",  # depends on users and orgs
                 "orgs",  # no dependencies
                 "users",  # no dependencies

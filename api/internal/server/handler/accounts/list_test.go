@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"testing"
 	"time"
+
 	"github.com/stretchr/testify/require"
 	"github.com/vlab-research/vlab/api/internal/storage"
 	"github.com/vlab-research/vlab/api/internal/testhelpers"
@@ -15,24 +16,21 @@ import (
 
 func TestHandler_Account_List(t *testing.T) {
 	assert := require.New(t)
-	entity := "fly"
-	authType := types.AccountType(entity)
 	created := time.Date(2020, time.November, 10, 23, 0, 0, 0, time.UTC)
 	testcases := []struct {
-		accounts []types.Account
+		accounts       []types.Account
 		description    string
 		expectedStatus int
-		// we  can't do exact matching due to timezones 
-		// so we just check that the response contains a list of characters
-		expectedRes []string
-		params      map[string]string
+		expectedRes    []string
+		unexpectedRes  []string
+		params         map[string]string
 	}{
 		{
 			accounts: []types.Account{
 				{
 					UserID:   testhelpers.CurrentUserID,
 					Name:     "fly123",
-					AuthType: authType,
+					AuthType: "fly",
 					ConnectedAccount: types.FlyConnectedAccount{
 						Credentials: sourcetypes.FlyCredentials{
 							APIKey: "supersecret",
@@ -42,7 +40,7 @@ func TestHandler_Account_List(t *testing.T) {
 				{
 					UserID:   testhelpers.CurrentUserID,
 					Name:     "typeform-test",
-					AuthType: authType,
+					AuthType: "typeform",
 					ConnectedAccount: types.TypeformConnectedAccount{
 						Credentials: sourcetypes.TypeformCredentials{
 							Key: "supersecret",
@@ -52,7 +50,7 @@ func TestHandler_Account_List(t *testing.T) {
 				{
 					UserID:   testhelpers.CurrentUserID,
 					Name:     "alchemer*!",
-					AuthType: authType,
+					AuthType: "alchemer",
 					ConnectedAccount: types.AlchemerConnectedAccount{
 						Credentials: sourcetypes.AlchemerCreds{
 							ApiToken:       "supersecret",
@@ -60,10 +58,25 @@ func TestHandler_Account_List(t *testing.T) {
 						},
 					},
 				},
+				{
+					UserID:   testhelpers.CurrentUserID,
+					Name:     "qualtrics-test",
+					AuthType: "qualtrics",
+					ConnectedAccount: types.QualtricsConnectedAccount{
+						Credentials: sourcetypes.QualtricsCredentials{
+							APIKey: "supersecret",
+						},
+					},
+				},
 			},
 			expectedStatus: 200,
-			expectedRes:    []string{`{"key":"supersecret"}`, `{"api_key":"supersecret"}`, `{"api_token":"supersecret","api_token_secret":"supersecret"}`},
-			description:    "return 200 with a list of accounts",
+			expectedRes: []string{
+				`"name":"fly123"`, `"authType":"typeform"`, `"connectedAccount":{"createdAt":"`,
+			},
+			unexpectedRes: []string{
+				`supersecret`, `credentials`, `"userId"`,
+			},
+			description: "return 200 with a list of accounts, carrying no secret material",
 		},
 		{
 			accounts:       []types.Account{},
@@ -76,7 +89,7 @@ func TestHandler_Account_List(t *testing.T) {
 				{
 					UserID:   testhelpers.CurrentUserID,
 					Name:     "typeform-test",
-					AuthType: authType,
+					AuthType: "typeform",
 					ConnectedAccount: types.TypeformConnectedAccount{
 						Credentials: sourcetypes.TypeformCredentials{
 							Key: "supersecret",
@@ -86,7 +99,7 @@ func TestHandler_Account_List(t *testing.T) {
 				{
 					UserID:   testhelpers.CurrentUserID,
 					Name:     "alchemer*!",
-					AuthType: authType,
+					AuthType: "alchemer",
 					ConnectedAccount: types.AlchemerConnectedAccount{
 						Credentials: sourcetypes.AlchemerCreds{
 							ApiToken:       "supersecret",
@@ -97,14 +110,51 @@ func TestHandler_Account_List(t *testing.T) {
 			},
 			expectedStatus: 200,
 			expectedRes:    []string{`"name":"alchemer*!"`},
-			params:         map[string]string{"authType": "alchemer"},
+			unexpectedRes:  []string{`typeform-test`},
+			params:         map[string]string{"type": "alchemer"},
 			description:    "return 200 with a filtered list",
+		},
+		{
+			accounts: []types.Account{
+				{
+					UserID:   testhelpers.CurrentUserID,
+					Name:     "agent",
+					AuthType: "api_token",
+					ConnectedAccount: types.VlabApiKeyConnectedAccount{
+						Credentials: types.VlabApiKeyCreds{
+							Token: "supersecret",
+							ID:    "42",
+						},
+					},
+				},
+				{
+					UserID:   testhelpers.CurrentUserID,
+					Name:     "dead-agent",
+					AuthType: "api_token_revoked",
+				},
+				{
+					UserID:   testhelpers.CurrentUserID,
+					Name:     "dashboard-copy",
+					AuthType: "api_key",
+					ConnectedAccount: types.VlabApiKeyConnectedAccount{
+						Credentials: types.VlabApiKeyCreds{
+							Token: "supersecret",
+							ID:    "42",
+						},
+					},
+				},
+			},
+			expectedStatus: 200,
+			expectedRes:    []string{`"data":[]`},
+			unexpectedRes:  []string{`api_token`, `api_key`, `supersecret`},
+			description:    "hide API-key rows; keys are the adopt service's domain",
 		},
 	}
 
 	for _, tc := range testcases {
 		t.Run(fmt.Sprintf("should %s", tc.description),
 			func(t *testing.T) {
+				testhelpers.DeleteAllStudies(t)
 				testhelpers.DeleteAllUsers(t)
 				testhelpers.DeleteAllAccounts(t)
 				testhelpers.CreateUser(t)
@@ -116,6 +166,9 @@ func TestHandler_Account_List(t *testing.T) {
 				for _, expected := range tc.expectedRes {
 					assert.Contains(res.Body, expected)
 				}
+				for _, unexpected := range tc.unexpectedRes {
+					assert.NotContains(res.Body, unexpected)
+				}
 				assert.Equal(res.StatusCode, tc.expectedStatus)
 			})
 	}
@@ -125,7 +178,6 @@ func TestHandler_Account_List(t *testing.T) {
 func listAccountRequest(params map[string]string) testhelpers.Response {
 	r := testhelpers.GetRepositories()
 	r.User.Create(context.TODO(), testhelpers.CurrentUserID)
-	fmt.Printf("%v", generateURLString(params))
 	return testhelpers.PerformGetRequest(
 		fmt.Sprintf("/accounts?%s", generateURLString(params)),
 		storage.Repositories{

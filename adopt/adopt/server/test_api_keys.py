@@ -1,25 +1,33 @@
-"""Tests for API-key hardening (Phase 0 of planning/agent-study-authoring.md).
+"""Tests for API keys v2 (`planning/credentials-and-api-keys.md` §4 Phase 1).
 
 The properties worth asserting, and why each one is here:
 
 - mint -> use -> revoke -> rejected: the whole point.
-- revoking one key leaves another alive: revocation is per-key, not per-user.
-- re-minting the SAME NAME does not resurrect the revoked key: the core `jti`
-  property, and the reason the lookup is not keyed on the name.
-- an expired key is rejected, by the token's own `exp` AND by its row.
-- a legacy (pre-hardening) token still works: the compatibility promise.
-- a tombstone for user A does not kill user B's identically-named legacy key:
-  the negative cache must be keyed per user, not per name.
-- scope enforcement allows and denies; `write` implies `read`; an absent scopes
-  claim is unrestricted.
+- the secret crosses the wire exactly once, at mint; no other response ever
+  contains it, in any field, on any route.
+- rotate keeps everything but the secret; the old secret dies immediately on
+  the rotating replica and the new one works on the same row.
+- PATCH may only narrow or rename: widening is a 400 and leaves the row
+  untouched, which is the property that keeps a management key from making any
+  key more powerful than it already was.
+- positive validity: a perfectly-shaped token with no live row is dead.
+- a JWT-shaped bearer is rejected outright — the HS256 acceptance path is
+  gone, by decision, and this pins the clean break.
+- the v1 routes are gone (404, not a silent behaviour change).
+- scopes are required at mint, and the lifetime is fixed: expires_in_days in
+  the body changes nothing.
+- credential_events records every mutation, naming who did it.
 """
 
+import hashlib
+import hmac
+import json as jsonlib
 import os
 import uuid
 from datetime import datetime, timedelta, timezone
 from test.dbfix import _reset_db
 from test.dbfix import cnf as db_conf
-from typing import Annotated, Optional
+from typing import Annotated
 from unittest.mock import patch
 
 import pytest
@@ -32,18 +40,9 @@ from ..db import execute
 os.environ["PG_URL"] = db_conf
 os.environ["AUTH0_DOMAIN"] = "_"
 os.environ["AUTH0_AUDIENCE"] = "_"
-os.environ["API_KEY_DOMAIN"] = "test-domain"
-os.environ["API_KEY_AUDIENCE"] = "test-audience"
-os.environ["API_KEY_SECRET"] = "api-key-secret"
 
 from . import api_keys as ak  # noqa: E402
-from .auth import (  # noqa: E402
-    API_KEY_AUDIENCE,
-    API_KEY_DOMAIN,
-    API_KEY_SECRET,
-    NAME_CLAIM,
-    DifferentAuthError,
-)
+from .auth import DifferentAuthError  # noqa: E402
 from .deps import User, get_current_user  # noqa: E402
 
 user_id = "test|api-keys"
@@ -51,7 +50,8 @@ other_user_id = "test|api-keys-other"
 
 # A token that is not one of ours at all. `verify_token` is mocked per test to
 # decide whether it authenticates (dashboard session) or raises
-# DifferentAuthError (fall through to the API-key verifier).
+# DifferentAuthError (a JWT-shaped bearer: dead since the v2 cutover). A real
+# v2 key never consults it, so the mock does not need flipping mid-test.
 AUTH0_TOKEN = "verysecret"
 
 
@@ -108,15 +108,13 @@ ORG = str(uuid.uuid4())
 
 
 # --------------------------------------------------------------------------
-# Fixtures
+# Fixtures and helpers
 # --------------------------------------------------------------------------
 
 
 @pytest.fixture(autouse=True)
 def clean_db():
     _reset_db()
-    # `_reset_db` deletes credentials rows behind the cache's back, so a stale
-    # positive entry from a previous test would make a deleted key look live.
     ak.clear_api_key_cache()
     execute(db_conf, "insert into users (id) values (%s)", (user_id,))
     execute(db_conf, "insert into users (id) values (%s)", (other_user_id,))
@@ -128,44 +126,52 @@ def _headers(token: str):
     return {"Authorization": f"Bearer {token}"}
 
 
-def _legacy_token(sub: str, name: str) -> str:
-    """A token exactly as `generate_api_token` produced it before hardening.
+def _as_dashboard(verify_mock, sub: str = user_id):
+    """Make the Auth0 path authenticate as `sub`. Used for requests the
+    dashboard makes: mints, lists, rotates, revokes."""
+    verify_mock.side_effect = None
+    verify_mock.return_value = {"sub": sub}
 
-    Note it DOES carry a jti — that is the whole reason vlab needs an explicit
-    version claim where fly could use jti-presence as the discriminator.
-    """
-    return jwt.encode(
-        {
-            "iss": API_KEY_DOMAIN,
-            "aud": API_KEY_AUDIENCE,
-            "iat": int(datetime.now(timezone.utc).timestamp()),
-            "jti": str(uuid.uuid4()),
-            "sub": sub,
-            NAME_CLAIM: name,
-            "type": "api_key",
-        },
-        API_KEY_SECRET,
-        algorithm="HS256",
+
+def _mint(verify_mock, name: str, scopes=None, extra_body=None, sub: str = user_id):
+    """Mint a key as the dashboard would, over Auth0 auth."""
+    _as_dashboard(verify_mock, sub)
+    body = {"name": name, "scopes": scopes if scopes is not None else ["*"]}
+    if extra_body:
+        body.update(extra_body)
+    return client.post("/users/api-keys", headers=_headers(AUTH0_TOKEN), json=body)
+
+
+def _row(public_id: str, column: str):
+    from ..db import query
+
+    rows = list(
+        query(
+            db_conf,
+            f"SELECT {column} FROM api_keys WHERE public_id = %s",  # noqa: S608
+            (public_id,),
+            as_dict=True,
+        )
+    )
+    return rows[0][column] if rows else None
+
+
+def _events(public_id: str):
+    from ..db import query
+
+    return list(
+        query(
+            db_conf,
+            "SELECT action, actor, object_key FROM credential_events "
+            "WHERE object_key = %s ORDER BY at ASC",
+            (public_id,),
+            as_dict=True,
+        )
     )
 
 
-def _mint(verify_mock, name: str, scopes=None, expires_in_days: Optional[int] = None):
-    """Mint a key as the dashboard would, over Auth0 auth."""
-    verify_mock.side_effect = None
-    verify_mock.return_value = {"sub": user_id}
-
-    body = {"name": name}
-    if scopes is not None:
-        body["scopes"] = scopes
-    if expires_in_days is not None:
-        body["expires_in_days"] = expires_in_days
-
-    res = client.post("/users/api-key", headers=_headers(AUTH0_TOKEN), json=body)
-
-    # Every later request in a test uses an API key, so hand the mock back
-    # configured to fall through to the API-key verifier.
-    verify_mock.side_effect = DifferentAuthError("not an auth0 token")
-    return res
+CONFS = f"/{ORG}/studies/s/confs/general"
+OPTIMIZE = f"/{ORG}/optimize/s/instruction"
 
 
 # --------------------------------------------------------------------------
@@ -183,7 +189,9 @@ def test_scope_grants_write_implies_read():
     assert not ak.scope_grants("studies:read", "studies:*")
 
 
-def test_absent_scopes_claim_is_unrestricted():
+def test_absent_scopes_is_the_dashboard_session_not_a_key():
+    # None now means only an Auth0 session: unrestricted for a human, never a
+    # state a v2 key can be in.
     assert ak.normalize_scopes(None) is None
     assert ak.scopes_allow(None, "studies:write")
     assert ak.is_authorized(None, "POST", f"/{ORG}/studies/s/confs/general")
@@ -197,7 +205,7 @@ def test_absent_scopes_claim_is_unrestricted():
 
 
 def test_required_scope_maps_vlab_paths():
-    # The org id is segment 1, so the resource has to be read from segment 2 —
+    # The org id is segment 1, so the resource has to be read from segment 2 --
     # a fly-style first-segment lookup would classify everything by a UUID.
     assert (
         ak.required_scope("POST", f"/{ORG}/studies/s/confs/general") == "studies:write"
@@ -216,15 +224,12 @@ def test_required_scope_maps_vlab_paths():
         ak.required_scope("GET", f"/{ORG}/studies/s/recruitment-stats") == "stats:read"
     )
     assert ak.required_scope("GET", f"/{ORG}/studies/s/cost-over-time") == "stats:read"
-    # The optimizer's per-stratum allocation. Same resource as the three above
-    # -- it is the same report `recruitment-stats` counts respondents out of --
-    # so it needed a name in the tail tuple and nothing else.
     assert ak.required_scope("GET", f"/{ORG}/studies/s/strata-progress") == "stats:read"
     assert ak.required_scope("GET", f"/{ORG}/optimize/s") == "optimize:read"
     assert (
         ak.required_scope("POST", f"/{ORG}/optimize/s/instruction") == "optimize:write"
     )
-    assert ak.required_scope("POST", "/users/api-key") == "auth:write"
+    assert ak.required_scope("POST", "/users/api-keys") == "auth:write"
     assert ak.required_scope("GET", "/users/api-keys") == "auth:read"
 
     # Discovery. `/{org}/studies` needed no new branch: the `studies` area's
@@ -241,11 +246,10 @@ def test_required_scope_maps_vlab_paths():
     # denied for a scoped key, rather than inheriting `studies:read`.
     assert ak.required_scope("GET", "/orgs/abc/members") is None
 
-    # The Meta Graph proxy (Phase 2). Every route under /{org}/meta, including
-    # the nested creative one, classifies on the area segment alone.
+    # The Meta Graph proxy. Every route under /{org}/meta, including the
+    # nested creative one, classifies on the area segment alone.
     assert ak.required_scope("GET", f"/{ORG}/meta/adaccounts") == "meta:read"
     assert ak.required_scope("GET", f"/{ORG}/meta/campaigns") == "meta:read"
-    assert ak.required_scope("GET", f"/{ORG}/meta/adsets") == "meta:read"
     assert ak.required_scope("GET", f"/{ORG}/meta/ads") == "meta:read"
     assert ak.required_scope("GET", f"/{ORG}/meta/ads/123/creative") == "meta:read"
     assert ak.required_scope("GET", f"/{ORG}/meta/credentials") == "meta:read"
@@ -261,23 +265,29 @@ def test_required_scope_maps_vlab_paths():
     assert not ak.is_authorized(
         ["studies:read"], "GET", f"/{ORG}/studies/s/unclassified"
     )
-    # ...but `*` still passes, because `*` means what an absent claim means.
+    # ...but `*` still passes, because `*` means what absent means for a
+    # dashboard session — and is now always explicitly asked for.
     assert ak.is_authorized(["*"], "GET", f"/{ORG}/studies/s/unclassified")
 
 
 def test_can_grant_scopes_is_attenuating():
     assert ak.can_grant_scopes(None, ["studies:read"])
-    assert ak.can_grant_scopes(None, None)
+    assert ak.can_grant_scopes(None, ["*"])
     assert ak.can_grant_scopes(["studies:write"], ["studies:read"])
     assert not ak.can_grant_scopes(["studies:read"], ["studies:write"])
-    # A `requested` of None is a request for FULL ACCESS, not for nothing.
-    assert not ak.can_grant_scopes(["studies:write", "auth:write"], None)
+    # Full access must be explicitly minter-granted; nobody mints `*` by
+    # omitting scopes anymore.
+    assert not ak.can_grant_scopes(["studies:write", "auth:write"], ["*"])
 
 
-def test_validate_scopes_rejects_typos():
+def test_validate_scopes_rejects_typos_and_absence():
     from fastapi import HTTPException
 
-    assert ak.validate_scopes(None) is None
+    # Absence is the compatibility rule that died with v2: scopes are required.
+    with pytest.raises(HTTPException) as e:
+        ak.validate_scopes(None)
+    assert e.value.status_code == 400
+
     assert ak.validate_scopes(["studies:read", "studies:read"]) == ["studies:read"]
 
     with pytest.raises(HTTPException) as e:
@@ -286,6 +296,48 @@ def test_validate_scopes_rejects_typos():
 
     with pytest.raises(HTTPException):
         ak.validate_scopes([])
+
+
+# --------------------------------------------------------------------------
+# Token format
+# --------------------------------------------------------------------------
+
+
+def test_parse_token_is_strict():
+    public_id, secret = ak.parse_api_key_token(
+        "vlab_0123abcd_" + "0" * ak.SECRET_LENGTH
+    )
+    assert public_id == "0123abcd"
+    assert secret == "0" * ak.SECRET_LENGTH
+
+    # Wrong prefix, wrong lengths, wrong alphabet, JWTs: all ValueError, and
+    # therefore never looked up in the database.
+    for bad in (
+        "vlab_short_" + "x" * ak.SECRET_LENGTH,
+        "vlab_" + "x" * 9 + "_" + "x" * ak.SECRET_LENGTH,
+        "fly_aaaaaaaaa_" + "x" * ak.SECRET_LENGTH,
+        "vlab_0123abcd_-bad-",
+        "vlab_0123abcd",
+        "header." + "x" * 20 + "." + "y" * 20,
+        "vlab_" + "x" * 8 + "_",
+    ):
+        with pytest.raises(ValueError):
+            ak.parse_api_key_token(bad)
+
+
+def test_minted_tokens_have_the_v2_shape():
+    token, public_id = ak.issue_api_key(user_id, "shape", ["*"])
+    assert token.startswith("vlab_")
+    match = ak._TOKEN_RE.match(token)
+    assert match is not None
+    # The handle the routes address is inside the token, and is not the secret.
+    assert match.group(1) == public_id
+    assert len(public_id) == ak.PUBLIC_ID_LENGTH
+    assert len(match.group(2)) == ak.SECRET_LENGTH
+
+
+def test_hash_secret_is_sha256_of_the_secret():
+    assert ak.hash_secret("abc") == hashlib.sha256(b"abc").digest()
 
 
 # --------------------------------------------------------------------------
@@ -299,8 +351,8 @@ def test_ttl_cache_caches_negatives_and_expires():
     assert cache.get("k", now=0) is ak.TtlCache._MISS
 
     # A cached None is a real answer ("known not to exist"), distinguishable
-    # from a miss. That distinction is what stops replayed random jtis becoming
-    # one database read each.
+    # from a miss. That distinction is what stops replayed random public ids
+    # becoming one database read each.
     cache.set("k", None, now=0)
     assert cache.get("k", now=10) is None
     assert cache.get("k", now=29.9) is None
@@ -316,113 +368,187 @@ def test_ttl_cache_is_bounded():
     assert cache.get("k4", now=0) == 4
 
 
+def test_unknown_public_ids_are_negatively_cached():
+    """Replaying random handles must not become one database read per request."""
+    bad = "vlab_zzzzzzzz_" + "x" * ak.SECRET_LENGTH
+    assert client.get(CONFS, headers=_headers(bad)).status_code == 401
+
+    ak.clear_api_key_cache()
+    with patch.object(ak, "_select_key_row") as select:
+        select.return_value = None
+        for _ in range(4):
+            assert client.get(CONFS, headers=_headers(bad)).status_code == 401
+    # The first use in the window read the database once; every use after
+    # that answers from the negative cache entry.
+    assert select.call_count == 1
+
+
 # --------------------------------------------------------------------------
-# Mint / use / revoke
+# Mint / use / rotate / revoke
 # --------------------------------------------------------------------------
 
 
 @patch("adopt.server.auth.verify_token")
-def test_mint_response_shape_is_unchanged(verify_mock):
-    """The dashboard's generateApiKey consumes data.{name,id,token}."""
-    res = _mint(verify_mock, "dashboard-key")
-    assert res.status_code == 201
+def test_mint_response_shape(verify_mock):
+    """The fields mint used to return, still returned; the token is new."""
+    res = _mint(verify_mock, "dashboard-key", scopes=["studies:read"])
+    assert res.status_code == 201, res.text
 
     data = res.json()["data"]
     assert data["name"] == "dashboard-key"
-    assert data["token"]
+    assert data["token"].startswith("vlab_")
     assert data["id"]
-    # Additive, so the existing TypeScript type still parses.
-    assert data["scopes"] is None
+    assert data["scopes"] == ["studies:read"]
     assert data["expires_at"]
+    # The handle in the body is the handle in the token.
+    assert data["token"].startswith(f"vlab_{data['id']}_")
+
+
+@patch("adopt.server.auth.verify_token")
+def test_the_secret_appears_only_in_the_mint_response(verify_mock):
+    """The invariant this whole plan exists for, asserted the blunt way."""
+    res = _mint(verify_mock, "secret-once", scopes=["*"])
+    token = res.json()["data"]["token"]
+
+    second = _mint(verify_mock, "other-name", scopes=["*"])
+    list_res = client.get(
+        "/users/api-keys",
+        headers=_headers(second.json()["data"]["token"]),
+    )
+    assert list_res.status_code == 200
+
+    without_secret = list_res.json()
+    # Schema assertions, the point being that no route can learn to leak: the
+    # old secret-bearing field names must not exist as fields, and the token
+    # string must not appear anywhere.
+    assert token not in jsonlib.dumps(without_secret)
+
+    def _keys(node):
+        if isinstance(node, dict):
+            for k, v in node.items():
+                yield k
+                yield from _keys(v)
+        elif isinstance(node, list):
+            for item in node:
+                yield from _keys(item)
+
+    body_keys = set(_keys(without_secret))
+    for forbidden in ("secret", "secret_hash", "token", "credentials", "details"):
+        assert forbidden not in body_keys
 
 
 @patch("adopt.server.auth.verify_token")
 def test_mint_use_revoke_rejected(verify_mock):
-    res = _mint(verify_mock, "agent")
+    res = _mint(verify_mock, "agent", scopes=["*"])
     token = res.json()["data"]["token"]
     key_id = res.json()["data"]["id"]
 
-    ok = client.get(f"/{ORG}/studies/s/confs/general", headers=_headers(token))
+    ok = client.get(CONFS, headers=_headers(token))
     assert ok.status_code == 200
     assert ok.json()["user"] == user_id
 
     revoked = client.delete(f"/users/api-keys/{key_id}", headers=_headers(token))
     assert revoked.status_code == 204
 
-    dead = client.get(f"/{ORG}/studies/s/confs/general", headers=_headers(token))
+    dead = client.get(CONFS, headers=_headers(token))
     assert dead.status_code == 401
 
 
 @patch("adopt.server.auth.verify_token")
-def test_revoking_one_key_leaves_the_other_working(verify_mock):
-    a = _mint(verify_mock, "key-a").json()["data"]
-    b = _mint(verify_mock, "key-b").json()["data"]
+def test_rotating_one_key_leaves_the_other_working(verify_mock):
+    a = _mint(verify_mock, "key-a", scopes=["*"]).json()["data"]
+    b = _mint(verify_mock, "key-b", scopes=["*"]).json()["data"]
+
+    _as_dashboard(verify_mock)
+    rotated = client.post(
+        f"/users/api-keys/{a['id']}/rotate", headers=_headers(AUTH0_TOKEN)
+    )
+    assert rotated.status_code == 201, rotated.text
+    new_a = rotated.json()["data"]
 
     assert (
+        client.get(CONFS, headers=_headers(a["token"])).status_code == 401
+    )
+    assert client.get(CONFS, headers=_headers(new_a["token"])).status_code == 200
+    assert client.get(CONFS, headers=_headers(b["token"])).status_code == 200
+
+
+@patch("adopt.server.auth.verify_token")
+def test_rotate_preserves_everything_but_the_secret(verify_mock):
+    minted = _mint(
+        verify_mock, "stable", scopes=["studies:read", "stats:read"]
+    ).json()["data"]
+    old_expires = _row(minted["id"], "expires_at")
+
+    _as_dashboard(verify_mock)
+    rotated = client.post(
+        f"/users/api-keys/{minted['id']}/rotate", headers=_headers(AUTH0_TOKEN)
+    )
+    new = rotated.json()["data"]
+
+    assert new["id"] == minted["id"]
+    assert new["name"] == minted["name"]
+    assert new["scopes"] == minted["scopes"]
+    assert new["expires_at"] == minted["expires_at"]
+    assert _row(minted["id"], "expires_at") == old_expires
+    assert new["token"] != minted["token"]
+
+
+@patch("adopt.server.auth.verify_token")
+def test_revoking_a_revoked_key_is_still_204(verify_mock):
+    minted = _mint(verify_mock, "idempotent", scopes=["*"]).json()["data"]
+
+    _as_dashboard(verify_mock)
+    assert (
         client.delete(
-            f"/users/api-keys/{a['id']}", headers=_headers(a["token"])
+            f"/users/api-keys/{minted['id']}", headers=_headers(AUTH0_TOKEN)
         ).status_code
         == 204
     )
-
     assert (
-        client.get(
-            f"/{ORG}/studies/s/confs/general", headers=_headers(a["token"])
+        client.delete(
+            f"/users/api-keys/{minted['id']}", headers=_headers(AUTH0_TOKEN)
         ).status_code
-        == 401
-    )
-    assert (
-        client.get(
-            f"/{ORG}/studies/s/confs/general", headers=_headers(b["token"])
-        ).status_code
-        == 200
+        == 204
     )
 
 
 @patch("adopt.server.auth.verify_token")
 def test_reusing_a_name_does_not_resurrect_the_revoked_key(verify_mock):
-    """The core jti property.
+    """Revocation frees the name (soft revoke releases it), so "agent" can be
+    minted again — and the old token must stay dead, because validity is
+    keyed on the row, and the new row is a different row."""
+    first = _mint(verify_mock, "agent", scopes=["*"]).json()["data"]
 
-    Revocation frees the name (the row is deleted, not flagged), so "agent" can
-    be minted again — and the old token must stay dead, because validity is
-    keyed on the jti and not on the name.
-    """
-    first = _mint(verify_mock, "agent").json()["data"]
-
+    _as_dashboard(verify_mock)
     assert (
         client.delete(
-            f"/users/api-keys/{first['id']}", headers=_headers(first["token"])
+            f"/users/api-keys/{first['id']}", headers=_headers(AUTH0_TOKEN)
         ).status_code
         == 204
     )
 
-    second = _mint(verify_mock, "agent").json()["data"]
+    second = _mint(verify_mock, "agent", scopes=["*"]).json()["data"]
     assert second["id"] != first["id"]
 
     assert (
-        client.get(
-            f"/{ORG}/studies/s/confs/general", headers=_headers(first["token"])
-        ).status_code
-        == 401
+        client.get(CONFS, headers=_headers(first["token"])).status_code == 401
     )
     assert (
-        client.get(
-            f"/{ORG}/studies/s/confs/general", headers=_headers(second["token"])
-        ).status_code
-        == 200
+        client.get(CONFS, headers=_headers(second["token"])).status_code == 200
     )
 
 
 @patch("adopt.server.auth.verify_token")
 def test_duplicate_live_name_is_a_conflict(verify_mock):
-    assert _mint(verify_mock, "agent").status_code == 201
-    assert _mint(verify_mock, "agent").status_code == 409
+    assert _mint(verify_mock, "agent", scopes=["*"]).status_code == 201
+    assert _mint(verify_mock, "agent", scopes=["*"]).status_code == 409
 
 
 @patch("adopt.server.auth.verify_token")
 def test_revoking_someone_elses_key_is_a_404(verify_mock):
     """404 and not 403, so this never confirms another user's key exists."""
-    mine = _mint(verify_mock, "mine").json()["data"]
+    mine = _mint(verify_mock, "mine", scopes=["*"]).json()["data"]
 
     verify_mock.side_effect = None
     verify_mock.return_value = {"sub": other_user_id}
@@ -430,22 +556,15 @@ def test_revoking_someone_elses_key_is_a_404(verify_mock):
     assert res.status_code == 404
 
     # ...and the key still works.
-    verify_mock.side_effect = DifferentAuthError("x")
-    assert (
-        client.get(
-            f"/{ORG}/studies/s/confs/general", headers=_headers(mine["token"])
-        ).status_code
-        == 200
-    )
+    assert client.get(CONFS, headers=_headers(mine["token"])).status_code == 200
 
 
 @patch("adopt.server.auth.verify_token")
 def test_list_api_keys(verify_mock):
     _mint(verify_mock, "one", scopes=["studies:read"])
-    _mint(verify_mock, "two")
+    _mint(verify_mock, "two", scopes=["*"])
 
-    verify_mock.side_effect = None
-    verify_mock.return_value = {"sub": user_id}
+    _as_dashboard(verify_mock)
     res = client.get("/users/api-keys", headers=_headers(AUTH0_TOKEN))
     assert res.status_code == 200
 
@@ -453,9 +572,11 @@ def test_list_api_keys(verify_mock):
     assert {k["name"] for k in keys} == {"one", "two"}
     by_name = {k["name"]: k for k in keys}
     assert by_name["one"]["scopes"] == ["studies:read"]
-    assert by_name["two"]["scopes"] is None
+    assert by_name["two"]["scopes"] == ["*"]
     assert all(k["expired"] is False for k in keys)
+    assert all(k["revoked"] is False for k in keys)
     assert all(k["id"] for k in keys)
+    assert "legacy_revocations" not in res.json()["data"]
 
     # Another user sees none of them.
     verify_mock.return_value = {"sub": other_user_id}
@@ -463,196 +584,393 @@ def test_list_api_keys(verify_mock):
     assert other.json()["data"]["keys"] == []
 
 
+@patch("adopt.server.auth.verify_token")
+def test_revoked_keys_are_hidden_behind_the_flag(verify_mock):
+    minted = _mint(verify_mock, "hidden", scopes=["*"]).json()["data"]
+
+    _as_dashboard(verify_mock)
+    client.delete(f"/users/api-keys/{minted['id']}", headers=_headers(AUTH0_TOKEN))
+
+    default = client.get("/users/api-keys", headers=_headers(AUTH0_TOKEN)).json()
+    assert default["data"]["keys"] == []
+
+    shown = client.get(
+        "/users/api-keys", params={"include_revoked": "true"},
+        headers=_headers(AUTH0_TOKEN),
+    ).json()
+    keys = shown["data"]["keys"]
+    assert [k["name"] for k in keys] == ["hidden"]
+    assert keys[0]["revoked"] is True
+    assert keys[0]["revoked_at"] is not None
+
+
 # --------------------------------------------------------------------------
-# Expiry
+# PATCH: rename / narrow only
 # --------------------------------------------------------------------------
 
 
 @patch("adopt.server.auth.verify_token")
-def test_expired_token_is_rejected(verify_mock):
-    """`exp` in the past: jose rejects it before the row is ever consulted.
+def test_patch_narrows_in_place(verify_mock):
+    minted = _mint(verify_mock, "wide", scopes=["studies:write"]).json()["data"]
 
-    Minted with a negative TTL rather than by waiting, and its row is live, so
-    the only thing that can be denying it is the token's own expiry.
-    """
-    verify_mock.side_effect = DifferentAuthError("x")
+    _as_dashboard(verify_mock)
+    res = client.patch(
+        f"/users/api-keys/{minted['id']}",
+        headers=_headers(AUTH0_TOKEN),
+        json={"scopes": ["studies:read"]},
+    )
+    assert res.status_code == 200, res.text
+    assert res.json()["scopes"] == ["studies:read"]
 
-    from .auth import generate_api_token
+    # Narrowing takes effect immediately, on the serving replica, without
+    # reissuing the token: same token, less power.
+    assert client.get(CONFS, headers=_headers(minted["token"])).status_code == 200
+    assert client.post(CONFS, headers=_headers(minted["token"])).status_code == 403
 
-    token, jti = generate_api_token(user_id=user_id, name="stale", ttl_days=-1)
-    assert ak._select_api_token_row(jti) is not None
 
-    res = client.get(f"/{ORG}/studies/s/confs/general", headers=_headers(token))
+@patch("adopt.server.auth.verify_token")
+def test_patch_widening_is_a_400_and_leaves_the_row_untouched(verify_mock):
+    minted = _mint(verify_mock, "narrow", scopes=["studies:write"]).json()["data"]
+
+    _as_dashboard(verify_mock)
+    res = client.patch(
+        f"/users/api-keys/{minted['id']}",
+        headers=_headers(AUTH0_TOKEN),
+        json={"scopes": ["responses:read"]},
+    )
+    assert res.status_code == 400
+    assert "narrowed" in res.json()["detail"]
+
+    # power is explicit: a full-access request is a widening, and so is
+    # dropping from studies:* to responses:*.
+    assert (
+        client.patch(
+            f"/users/api-keys/{minted['id']}",
+            headers=_headers(AUTH0_TOKEN),
+            json={"scopes": ["*"]},
+        ).status_code
+        == 400
+    )
+
+    assert _row(minted["id"], "scopes") == ["studies:write"]
+    assert client.post(CONFS, headers=_headers(minted["token"])).status_code == 200
+
+
+@patch("adopt.server.auth.verify_token")
+def test_patch_dropping_star_to_a_subset_is_allowed(verify_mock):
+    minted = _mint(verify_mock, "full", scopes=["*"]).json()["data"]
+
+    _as_dashboard(verify_mock)
+    res = client.patch(
+        f"/users/api-keys/{minted['id']}",
+        headers=_headers(AUTH0_TOKEN),
+        json={"scopes": ["studies:read"]},
+    )
+    assert res.status_code == 200
+    assert client.post(CONFS, headers=_headers(minted["token"])).status_code == 403
+
+
+@patch("adopt.server.auth.verify_token")
+def test_patch_renames(verify_mock):
+    minted = _mint(verify_mock, "old-name", scopes=["*"]).json()["data"]
+
+    _as_dashboard(verify_mock)
+    res = client.patch(
+        f"/users/api-keys/{minted['id']}",
+        headers=_headers(AUTH0_TOKEN),
+        json={"name": "new-name"},
+    )
+    assert res.status_code == 200
+    assert res.json()["name"] == "new-name"
+    assert res.json()["id"] == minted["id"]
+
+
+@patch("adopt.server.auth.verify_token")
+def test_patch_rename_conflicts_with_a_live_key(verify_mock):
+    _mint(verify_mock, "taken", scopes=["*"])
+    other = _mint(verify_mock, "renamer", scopes=["*"]).json()["data"]
+
+    _as_dashboard(verify_mock)
+    res = client.patch(
+        f"/users/api-keys/{other['id']}",
+        headers=_headers(AUTH0_TOKEN),
+        json={"name": "taken"},
+    )
+    assert res.status_code == 409
+
+
+@patch("adopt.server.auth.verify_token")
+def test_patch_with_nothing_to_do_is_a_400(verify_mock):
+    minted = _mint(verify_mock, "empty", scopes=["*"]).json()["data"]
+
+    _as_dashboard(verify_mock)
+    res = client.patch(
+        f"/users/api-keys/{minted['id']}", headers=_headers(AUTH0_TOKEN), json={}
+    )
+    assert res.status_code == 400
+
+
+@patch("adopt.server.auth.verify_token")
+def test_patch_on_a_revoked_or_unknown_key_is_a_404(verify_mock):
+    minted = _mint(verify_mock, "gone", scopes=["*"]).json()["data"]
+
+    _as_dashboard(verify_mock)
+    client.delete(f"/users/api-keys/{minted['id']}", headers=_headers(AUTH0_TOKEN))
+
+    res = client.patch(
+        f"/users/api-keys/{minted['id']}",
+        headers=_headers(AUTH0_TOKEN),
+        json={"name": "zombie"},
+    )
+    assert res.status_code == 404
+
+    unknown = client.patch(
+        "/users/api-keys/zzzzzzzz",
+        headers=_headers(AUTH0_TOKEN),
+        json={"name": "ghost"},
+    )
+    assert unknown.status_code == 404
+
+
+# --------------------------------------------------------------------------
+# Positive validity and expiry
+# --------------------------------------------------------------------------
+
+
+def test_an_expired_key_is_rejected_by_the_row():
+    """`expires_at` in the past: the row says the key is dead even though its
+    shape and secret are perfectly live."""
+    token, _ = ak.issue_api_key(user_id, "stale", ["*"], ttl_days=-1)
+
+    res = client.get(CONFS, headers=_headers(token))
     assert res.status_code == 401
 
 
-@patch("adopt.server.auth.verify_token")
-def test_expired_row_is_rejected_even_when_the_token_is_not(verify_mock):
-    """Shortening a key's life by editing its row works without reissuing it."""
-    verify_mock.side_effect = DifferentAuthError("x")
+def test_expiry_is_enforced_by_the_row():
+    token, public_id = ak.issue_api_key(user_id, "short", ["*"])
+    assert client.get(CONFS, headers=_headers(token)).status_code == 200
 
-    from .auth import generate_api_token
-
-    token, jti = generate_api_token(user_id=user_id, name="short", ttl_days=90)
-    assert client.get(f"/{ORG}/optimize/s", headers=_headers(token)).status_code == 200
-
-    past = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
+    past = datetime.now(timezone.utc) - timedelta(minutes=1)
     execute(
         db_conf,
-        "update credentials set details = jsonb_set(details, '{expires_at}', %s) "
-        "where entity = 'api_token' and api_token_jti = %s",
-        (f'"{past}"', jti),
+        "UPDATE api_keys SET expires_at = %s WHERE public_id = %s",
+        (past, public_id),
     )
     ak.clear_api_key_cache()
 
-    res = client.get(f"/{ORG}/studies/s/confs/general", headers=_headers(token))
+    res = client.get(CONFS, headers=_headers(token))
     assert res.status_code == 401
 
 
-@patch("adopt.server.auth.verify_token")
-def test_minted_keys_carry_an_exp(verify_mock):
-    res = _mint(verify_mock, "bounded", expires_in_days=7)
-    token = res.json()["data"]["token"]
-
-    claims = jwt.get_unverified_claims(token)
-    assert "exp" in claims
-    ttl = claims["exp"] - claims["iat"]
-    assert 6 * 86400 < ttl <= 7 * 86400 + 60
-
-
-@patch("adopt.server.auth.verify_token")
-def test_a_v2_token_with_no_row_is_rejected(verify_mock):
-    """Positive validity: a perfectly-signed, unexpired token is not enough.
+def test_a_token_with_no_row_is_rejected():
+    """Positive validity: a well-shaped token is not enough.
 
     This is the property that makes revocation real, asserted directly rather
-    than through the revoke endpoint: delete the row by any means and the token
-    stops working.
-    """
-    verify_mock.side_effect = DifferentAuthError("x")
+    than through the revoke endpoint: erase the row by any means and the token
+    stops working."""
+    token, public_id = ak.issue_api_key(user_id, "orphan", ["*"])
+    assert client.get(CONFS, headers=_headers(token)).status_code == 200
 
-    from .auth import generate_api_token
-
-    token, jti = generate_api_token(user_id=user_id, name="orphan")
-    assert client.get(f"/{ORG}/optimize/s", headers=_headers(token)).status_code == 200
-
-    execute(db_conf, "delete from credentials where api_token_jti = %s", (jti,))
+    execute(db_conf, "DELETE FROM api_keys WHERE public_id = %s", (public_id,))
     ak.clear_api_key_cache()
 
-    res = client.get(f"/{ORG}/studies/s/confs/general", headers=_headers(token))
+    res = client.get(CONFS, headers=_headers(token))
     assert res.status_code == 401
 
 
+def test_a_wrong_secret_for_a_live_row_is_rejected():
+    token, public_id = ak.issue_api_key(user_id, "right", ["*"])
+    assert client.get(CONFS, headers=_headers(token)).status_code == 200
+
+    forged = f"vlab_{public_id}_{'0' * ak.SECRET_LENGTH}"
+    assert client.get(CONFS, headers=_headers(forged)).status_code == 401
+
+
+def test_the_hash_compare_is_constant_time():
+    """Pinned by spy rather than by timing: the verifier must go through
+    `hmac.compare_digest`, never `==` on the digest."""
+    token, _ = ak.issue_api_key(user_id, "timed", ["*"])
+    with patch.object(
+        ak.hmac, "compare_digest", wraps=hmac.compare_digest
+    ) as spy:
+        assert client.get(CONFS, headers=_headers(token)).status_code == 200
+    assert spy.call_count >= 1
+
+
 # --------------------------------------------------------------------------
-# Legacy compatibility
+# The clean break
 # --------------------------------------------------------------------------
 
 
 @patch("adopt.server.auth.verify_token")
-def test_legacy_token_with_no_row_and_no_exp_still_works(verify_mock):
-    """The compatibility promise: no production key breaks on deploy day.
-
-    A legacy token carries a jti (vlab always minted one) but no version claim
-    and no row, and is accepted anyway. It is also unrestricted, because it has
-    no scopes claim.
-    """
-    verify_mock.side_effect = DifferentAuthError("x")
-    token = _legacy_token(user_id, "old-key")
-
-    assert (
-        client.get(
-            f"/{ORG}/studies/s/confs/general", headers=_headers(token)
-        ).status_code
-        == 200
+def test_a_jwt_shaped_bearer_is_dead(verify_mock):
+    """The HS256 acceptance path is gone: a token minted the old way, with the
+    old secret, does not verify — nothing verifies it."""
+    verify_mock.side_effect = DifferentAuthError("not an auth0 token")
+    old_style = jwt.encode(
+        {
+            "iss": "test-domain",
+            "aud": "test-audience",
+            "jti": str(uuid.uuid4()),
+            "sub": user_id,
+            "type": "api_key",
+        },
+        "api-key-secret",
+        algorithm="HS256",
     )
-    assert (
-        client.post(
-            f"/{ORG}/optimize/s/instruction", headers=_headers(token)
-        ).status_code
-        == 200
-    )
+
+    res = client.get(CONFS, headers=_headers(old_style))
+    assert res.status_code == 401
+
+    # And a JWT signed with any other secret is equally dead.
+    stranger = jwt.encode({"sub": user_id}, "something-else", algorithm="HS256")
+    assert client.get(CONFS, headers=_headers(stranger)).status_code == 401
 
 
 @patch("adopt.server.auth.verify_token")
-def test_legacy_token_is_revocable_by_name(verify_mock):
-    token = _legacy_token(user_id, "leaked")
-
-    verify_mock.side_effect = DifferentAuthError("x")
-    assert (
-        client.get(
-            f"/{ORG}/studies/s/confs/general", headers=_headers(token)
-        ).status_code
-        == 200
+def test_the_v1_routes_are_gone(verify_mock):
+    """Removed, not repurposed: the only key routes are the v2 five."""
+    res = client.post(
+        "/users/api-key", headers=_headers(AUTH0_TOKEN), json={"name": "x"}
     )
+    assert res.status_code == 404
 
-    verify_mock.side_effect = None
-    verify_mock.return_value = {"sub": user_id}
     res = client.post(
         "/users/api-keys/legacy-revocations",
         headers=_headers(AUTH0_TOKEN),
         json={"name": "leaked"},
     )
-    assert res.status_code == 201
-
-    verify_mock.side_effect = DifferentAuthError("x")
-    assert (
-        client.get(
-            f"/{ORG}/studies/s/confs/general", headers=_headers(token)
-        ).status_code
-        == 401
-    )
+    # "legacy-revocations" parses as a {public_id}, but no POST exists on
+    # that template, so the method is refused. Tombstoning had exactly one
+    # purpose (killing leaked rows-less keys) and left with its keys.
+    assert res.status_code == 405
 
 
-@patch("adopt.server.auth.verify_token")
-def test_legacy_revocation_does_not_leak_across_users(verify_mock):
-    """The negative cache is keyed per user, not per name.
-
-    Two users may each hold a legacy key called "agent". One revoking theirs
-    must not deny the other's — a name-only cache key would do exactly that,
-    and the failure would be invisible until someone's key stopped working.
-    """
-    mine = _legacy_token(user_id, "agent")
-    theirs = _legacy_token(other_user_id, "agent")
-
-    verify_mock.side_effect = DifferentAuthError("x")
-    # Warm the cache for BOTH before revoking, so a leak would be a cache leak
-    # and not just a query bug.
-    assert client.get(f"/{ORG}/optimize/s", headers=_headers(mine)).status_code == 200
-    assert client.get(f"/{ORG}/optimize/s", headers=_headers(theirs)).status_code == 200
-
-    verify_mock.side_effect = None
-    verify_mock.return_value = {"sub": user_id}
-    assert (
-        client.post(
-            "/users/api-keys/legacy-revocations",
-            headers=_headers(AUTH0_TOKEN),
-            json={"name": "agent"},
-        ).status_code
-        == 201
-    )
-
-    verify_mock.side_effect = DifferentAuthError("x")
-    assert client.get(f"/{ORG}/optimize/s", headers=_headers(mine)).status_code == 401
-    assert client.get(f"/{ORG}/optimize/s", headers=_headers(theirs)).status_code == 200
+# --------------------------------------------------------------------------
+# Mint-time rules: scopes required, life fixed
+# --------------------------------------------------------------------------
 
 
 @patch("adopt.server.auth.verify_token")
-def test_tombstone_does_not_block_a_new_v2_key_of_the_same_name(verify_mock):
-    """A v2 key is validated by jti and never consults tombstones."""
-    verify_mock.side_effect = None
-    verify_mock.return_value = {"sub": user_id}
-    client.post(
-        "/users/api-keys/legacy-revocations",
+def test_mint_requires_scopes(verify_mock):
+    """Omitted scopes are a 422, not an unrestricted key."""
+    _as_dashboard(verify_mock)
+    res = client.post(
+        "/users/api-keys", headers=_headers(AUTH0_TOKEN), json={"name": "whoops"}
+    )
+    assert res.status_code == 422
+
+
+@patch("adopt.server.auth.verify_token")
+def test_mint_ignores_expires_in_days(verify_mock):
+    """The life is fixed at 365 days; the knob is gone even if a client sends
+    the old field."""
+    res = _mint(
+        verify_mock, "seven", scopes=["*"], extra_body={"expires_in_days": 7}
+    )
+    assert res.status_code == 201, res.text
+    public_id = res.json()["data"]["id"]
+
+    expires_at = _row(public_id, "expires_at")
+    created_at = _row(public_id, "created_at")
+    assert expires_at is not None and created_at is not None
+    assert expires_at - created_at >= timedelta(days=364)
+
+
+@patch("adopt.server.auth.verify_token")
+def test_unknown_scope_is_rejected_at_mint(verify_mock):
+    _as_dashboard(verify_mock)
+    res = client.post(
+        "/users/api-keys",
         headers=_headers(AUTH0_TOKEN),
-        json={"name": "agent"},
+        json={"name": "typo", "scopes": ["studies:reed"]},
     )
+    assert res.status_code == 400
+    assert "unknown scope" in res.json()["detail"]
 
-    fresh = _mint(verify_mock, "agent").json()["data"]
-    assert (
-        client.get(
-            f"/{ORG}/studies/s/confs/general", headers=_headers(fresh["token"])
-        ).status_code
-        == 200
+
+# --------------------------------------------------------------------------
+# last_used_at
+# --------------------------------------------------------------------------
+
+
+@patch("adopt.server.auth.verify_token")
+def test_last_used_at_is_written_at_most_hourly(verify_mock):
+    minted = _mint(verify_mock, "busy", scopes=["studies:read"]).json()["data"]
+    token, public_id = minted["token"], minted["id"]
+
+    def _used_at():
+        return _row(public_id, "last_used_at")
+
+    # First use writes it.
+    assert client.get(f"/{ORG}/studies", headers=_headers(token)).status_code == 200
+    first = _used_at()
+    assert first is not None
+
+    # Uses within the hour do not: the value stays at the injected one, not
+    # at "now". (No rewrite also means no drift back toward the present.)
+    execute(
+        db_conf,
+        "UPDATE api_keys SET last_used_at = %s WHERE public_id = %s",
+        (datetime.now(timezone.utc) - timedelta(minutes=10), public_id),
     )
+    ak.clear_api_key_cache()
+    assert client.get(f"/{ORG}/studies", headers=_headers(token)).status_code == 200
+    assert _used_at() is not None and _used_at() < first
+
+    # An hour since the last write does.
+    execute(
+        db_conf,
+        "UPDATE api_keys SET last_used_at = %s WHERE public_id = %s",
+        (datetime.now(timezone.utc) - timedelta(hours=2), public_id),
+    )
+    ak.clear_api_key_cache()
+    assert client.get(f"/{ORG}/studies", headers=_headers(token)).status_code == 200
+    assert _used_at() >= first
+
+
+# --------------------------------------------------------------------------
+# Audit events
+# --------------------------------------------------------------------------
+
+
+@patch("adopt.server.auth.verify_token")
+def test_every_mutation_records_a_credential_event(verify_mock):
+    minted = _mint(verify_mock, "audited", scopes=["*"]).json()["data"]
+    public_id = minted["id"]
+
+    _as_dashboard(verify_mock)
+    client.patch(
+        f"/users/api-keys/{public_id}",
+        headers=_headers(AUTH0_TOKEN),
+        json={"name": "audited-2"},
+    )
+    client.post(f"/users/api-keys/{public_id}/rotate", headers=_headers(AUTH0_TOKEN))
+    client.delete(f"/users/api-keys/{public_id}", headers=_headers(AUTH0_TOKEN))
+
+    assert [(e["action"], e["actor"]) for e in _events(public_id)] == [
+        ("created", "dashboard"),
+        ("updated", "dashboard"),
+        ("rotated", "dashboard"),
+        ("revoked", "dashboard"),
+    ]
+    assert all(e["object_key"] == public_id for e in _events(public_id))
+
+
+@patch("adopt.server.auth.verify_token")
+def test_a_key_minting_a_key_is_named_as_the_actor(verify_mock):
+    parent_token, parent_id = ak.issue_api_key(user_id, "parent", ["*"])
+
+    res = client.post(
+        "/users/api-keys",
+        headers=_headers(parent_token),
+        json={"name": "child", "scopes": ["studies:read"]},
+    )
+    assert res.status_code == 201, res.text
+    child_id = res.json()["data"]["id"]
+
+    events = {e["action"]: e["actor"] for e in _events(child_id)}
+    assert events["created"] == f"api:{parent_id}"
 
 
 # --------------------------------------------------------------------------
@@ -666,18 +984,8 @@ def test_read_scope_allows_reads_and_denies_writes(verify_mock):
         "token"
     ]
 
-    assert (
-        client.get(
-            f"/{ORG}/studies/s/confs/general", headers=_headers(token)
-        ).status_code
-        == 200
-    )
-    assert (
-        client.post(
-            f"/{ORG}/studies/s/confs/general", headers=_headers(token)
-        ).status_code
-        == 403
-    )
+    assert client.get(CONFS, headers=_headers(token)).status_code == 200
+    assert client.post(CONFS, headers=_headers(token)).status_code == 403
 
 
 @patch("adopt.server.auth.verify_token")
@@ -686,18 +994,8 @@ def test_write_scope_implies_read(verify_mock):
         "token"
     ]
 
-    assert (
-        client.get(
-            f"/{ORG}/studies/s/confs/general", headers=_headers(token)
-        ).status_code
-        == 200
-    )
-    assert (
-        client.post(
-            f"/{ORG}/studies/s/confs/general", headers=_headers(token)
-        ).status_code
-        == 200
-    )
+    assert client.get(CONFS, headers=_headers(token)).status_code == 200
+    assert client.post(CONFS, headers=_headers(token)).status_code == 200
 
 
 @patch("adopt.server.auth.verify_token")
@@ -736,12 +1034,7 @@ def test_studies_scope_does_not_grant_responses(verify_mock):
         "token"
     ]
 
-    assert (
-        client.get(
-            f"/{ORG}/studies/s/confs/general", headers=_headers(token)
-        ).status_code
-        == 200
-    )
+    assert client.get(CONFS, headers=_headers(token)).status_code == 200
     assert (
         client.get(
             f"/{ORG}/studies/s/ad-attributions", headers=_headers(token)
@@ -755,12 +1048,7 @@ def test_studies_scope_does_not_grant_responses(verify_mock):
         == 403
     )
     # Nor does it let the key spend money.
-    assert (
-        client.post(
-            f"/{ORG}/optimize/s/instruction", headers=_headers(token)
-        ).status_code
-        == 403
-    )
+    assert client.post(OPTIMIZE, headers=_headers(token)).status_code == 403
 
 
 @patch("adopt.server.auth.verify_token")
@@ -786,14 +1074,16 @@ def test_stats_scope_reaches_strata_progress_and_studies_scope_does_not(verify_m
 
 
 @patch("adopt.server.auth.verify_token")
-def test_unscoped_key_is_unrestricted(verify_mock):
-    token = _mint(verify_mock, "full").json()["data"]["token"]
+def test_a_full_access_key_is_authorized_everywhere_because_it_asked(verify_mock):
+    """`*` means what an absent claim used to mean — but now only because it
+    was explicitly requested, badged in the UI, and visible in the list."""
+    token = _mint(verify_mock, "full", scopes=["*"]).json()["data"]["token"]
 
     for method, path in (
-        ("get", f"/{ORG}/studies/s/confs/general"),
-        ("post", f"/{ORG}/studies/s/confs/general"),
+        ("get", CONFS),
+        ("post", CONFS),
         ("get", f"/{ORG}/studies/s/ad-attributions"),
-        ("post", f"/{ORG}/optimize/s/instruction"),
+        ("post", OPTIMIZE),
         ("get", f"/{ORG}/studies/s/unclassified"),
     ):
         res = getattr(client, method)(path, headers=_headers(token))
@@ -823,7 +1113,9 @@ def test_scoped_key_cannot_mint_or_list_keys(verify_mock):
 
     assert (
         client.post(
-            "/users/api-key", headers=_headers(token), json={"name": "escalation"}
+            "/users/api-keys",
+            headers=_headers(token),
+            json={"name": "escalation", "scopes": ["studies:read"]},
         ).status_code
         == 403
     )
@@ -839,7 +1131,7 @@ def test_minting_is_attenuating(verify_mock):
 
     # Narrower: fine.
     ok = client.post(
-        "/users/api-key",
+        "/users/api-keys",
         headers=_headers(parent),
         json={"name": "child", "scopes": ["studies:read"]},
     )
@@ -847,48 +1139,30 @@ def test_minting_is_attenuating(verify_mock):
 
     # Wider: refused.
     wider = client.post(
-        "/users/api-key",
+        "/users/api-keys",
         headers=_headers(parent),
         json={"name": "greedy", "scopes": ["responses:read"]},
     )
     assert wider.status_code == 403
 
-    # Unscoped means FULL ACCESS, so a scoped key cannot mint one.
-    unscoped = client.post(
-        "/users/api-key", headers=_headers(parent), json={"name": "unscoped"}
+    # Full access must be explicitly grantable by the minter; a scoped key
+    # cannot get there by asking for `*`.
+    star = client.post(
+        "/users/api-keys",
+        headers=_headers(parent),
+        json={"name": "star", "scopes": ["*"]},
     )
-    assert unscoped.status_code == 403
-
-
-@patch("adopt.server.auth.verify_token")
-def test_unknown_scope_is_rejected_at_mint(verify_mock):
-    verify_mock.side_effect = None
-    verify_mock.return_value = {"sub": user_id}
-    res = client.post(
-        "/users/api-key",
-        headers=_headers(AUTH0_TOKEN),
-        json={"name": "typo", "scopes": ["studies:reed"]},
-    )
-    assert res.status_code == 400
-    assert "unknown scope" in res.json()["detail"]
+    assert star.status_code == 403
 
 
 @patch("adopt.server.auth.verify_token")
 def test_auth0_sessions_are_never_scope_restricted(verify_mock):
     """An RS256 dashboard session has no scopes claim, so nothing changes for it."""
-    verify_mock.side_effect = None
-    verify_mock.return_value = {"sub": user_id}
-
+    _as_dashboard(verify_mock)
+    assert client.post(CONFS, headers=_headers(AUTH0_TOKEN)).status_code == 200
     assert (
-        client.post(
-            f"/{ORG}/studies/s/confs/general", headers=_headers(AUTH0_TOKEN)
-        ).status_code
-        == 200
-    )
-    assert (
-        client.get(
-            f"/{ORG}/studies/s/unclassified", headers=_headers(AUTH0_TOKEN)
-        ).status_code
+        client.get(f"/{ORG}/studies/s/unclassified", headers=_headers(AUTH0_TOKEN))
+        .status_code
         == 200
     )
 

@@ -29,6 +29,7 @@ import { Cursor } from '../types/api';
 import {
   AccountsApiResponse,
   AccountApiResponse,
+  ApiKeysApiResponse,
   ConnectedAccount,
   CreateAccountApiResponse,
 } from '../types/account';
@@ -291,20 +292,65 @@ const deleteAccount = ({
 
 const generateApiKey = ({
   name,
+  scopes,
   accessToken,
 }: {
   name: string;
+  scopes: string[];
   accessToken: string;
 }) =>
   apiRequest<CreateApiKeyResponse>(
-    `/users/api-key`,
+    `/users/api-keys`,
     {
       accessToken,
       method: 'POST',
-      body: { name },
+      // Scopes are required on the server: full access is an explicit '*',
+      // never an omission. The response is the only place the token exists.
+      body: { name, scopes },
       baseURL: process.env.REACT_APP_CONF_SERVER_URL,
     }
   );
+
+
+const fetchApiKeys = ({
+  accessToken,
+  includeRevoked = false,
+  defaultErrorMessage = 'Could not fetch your API keys',
+}: {
+  accessToken: string;
+  includeRevoked?: boolean;
+  defaultErrorMessage?: string;
+}) =>
+  apiRequest<ApiKeysApiResponse>(
+    includeRevoked ? `/users/api-keys?include_revoked=true` : `/users/api-keys`,
+    {
+      accessToken,
+      defaultErrorMessage,
+      baseURL: process.env.REACT_APP_CONF_SERVER_URL,
+    }
+  ).then(({ data }) => data.keys);
+
+
+const rotateApiKey = ({
+  id,
+  accessToken,
+}: {
+  id: string;
+  accessToken: string;
+}) =>
+  apiRequest<CreateApiKeyResponse>(`/users/api-keys/${id}/rotate`, {
+    accessToken,
+    method: 'POST',
+    baseURL: process.env.REACT_APP_CONF_SERVER_URL,
+  });
+
+
+const revokeApiKey = ({ id, accessToken }: { id: string; accessToken: string }) =>
+  apiRequest<void>(`/users/api-keys/${id}`, {
+    accessToken,
+    method: 'DELETE',
+    baseURL: process.env.REACT_APP_CONF_SERVER_URL,
+  });
 
 
 const optimizeStudy = ({
@@ -632,7 +678,13 @@ const getErrorMessageFor = async (
     return "There was an error with the data submitted. Please check your information and try again or contact your administrator"
   }
 
-  return responseBody.error || responseBody.detail || defaultErrorMessage;
+  // The Go api answers with {error: {message, code}}; adopt with {detail: …}.
+  return (
+    responseBody.error?.message ||
+    (typeof responseBody.error === 'string' ? responseBody.error : '') ||
+    responseBody.detail ||
+    defaultErrorMessage
+  );
 };
 
 export const fetchCurrentData = ({
@@ -707,6 +759,9 @@ const fetchStudyRecruitmentStats = ({
 
 export const authenticatedApiCalls = {
   generateApiKey,
+  fetchApiKeys,
+  rotateApiKey,
+  revokeApiKey,
   optimizeStudy,
   runInstruction,
   fetchStudies,

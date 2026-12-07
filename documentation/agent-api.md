@@ -48,12 +48,20 @@ names. Both hosts are declared in
 | Host (prod) | `vlab-dashboard-api.toixo.vlab.digital` | `vlab-study-conf-api.toixo.vlab.digital` |
 | Source | `api/` | `adopt/adopt/server/` |
 | Helm service name | `dashboard` | `conf-dashboard` |
-| Owns | studies (list/read; create, now deprecated in favour of the Python route), users, orgs, accounts and credentials, the Facebook OAuth exchange, one legacy segments-progress route | **study creation and all study configuration**, optimize, instructions, study errors, ad attributions, recruitment stats, the read-only Meta Graph proxy, API keys (mint, list, revoke) |
+| Owns | studies (list/read; create, now deprecated in favour of the Python route), users, orgs, accounts and credentials, the Facebook OAuth exchange, one legacy segments-progress route | **study creation and all study configuration**, optimize, instructions, study errors, ad attributions, recruitment stats, the read-only Meta Graph proxy, API keys (mint, list, rotate, revoke) |
 | Auth | Auth0 RS256 **only** (`api/internal/server/server.go:43`) | Auth0 RS256 **or** a vlab API key |
 
 **Everything in this document is on the Python service** unless it says
 otherwise. An API key is accepted on every route there (subject to its scopes)
 and on no route on the Go service.
+
+The Go service's connected-accounts plane (`/accounts`, `/facebook/token`)
+returns no secret material at all and rejects the `api_key`, `api_token`
+or `api_token_revoked` entities outright — API keys are minted, listed,
+rotated and revoked only on the Python service (`/users/api-keys`, `…`).
+Error bodies from the accounts routes are a single shape,
+`{"error": {"message": …, "code": …}}`, and never echo what was submitted.
+See `planning/credentials-and-api-keys.md` for the two-table model.
 
 The Go service also registers `POST/GET /:org/studies/:slug/conf`
 (`api/internal/server/server.go:77-78`) with a full set of conf structs in
@@ -67,62 +75,78 @@ specification and do not call those routes.
 ### Getting a key
 
 ```
-POST /users/api-key
+POST /users/api-keys
 Authorization: Bearer <Auth0 access token, or an API key scoped auth:write>
 { "name": "hpv-agent",
-  "scopes": ["studies:write", "meta:read", "optimize:read"],  // optional; omit = unrestricted
-  "expires_in_days": 30 }                         // optional; default 90, max 365
+  "scopes": ["studies:write", "meta:read", "optimize:read"] }
 
-201 { "data": { "name": "hpv-agent", "id": "<jti>", "token": "eyJ…",
-                "scopes": ["studies:write", "optimize:read"],
-                "expires_at": "2026-10-04T…+00:00" } }
+201 { "data": { "name": "hpv-agent", "id": "k7Q2mX9a",
+                "token": "vlab_k7Q2mX9a_<44 chars>",
+                "scopes": ["studies:write", "meta:read", "optimize:read"],
+                "expires_at": "2027-12-06T…+00:00" } }
 ```
 
-`adopt/adopt/server/api_keys.py` (`create_api_key`); minting in
-`generate_api_token` (`adopt/adopt/server/auth.py`). `name`, `id` and `token`
-are the shape the dashboard already consumes; `scopes` and `expires_at` are
-additive. A blank name is `400`; a name over 200 characters is `400`; a name
-you already hold a live key under is
-`409 {"detail": "An API key named 'hpv-agent' already exists"}`. Revoke the old
-one first, or pick another name — revocation frees the name.
+`scopes` is **required** — absent never means unrestricted, and full access
+is an explicit `["*"]` that the dashboard badges as such. There is no
+`expires_in_days`: every key works for a fixed 365 days, and a key that
+should live shorter than that gets rotated or revoked, not shortened (the
+field is ignored if a client still sends it).
+
+`adopt/adopt/server/api_keys.py` (`create_api_key`). A blank name is `400`;
+a name over 200 characters is `400`; a name you already hold a live key
+under is `409 {"detail": "An API key named 'hpv-agent' already exists"}`.
+Revoke the old one first, or pick another name — revocation frees the name.
 
 Note the bootstrap: **minting a key requires a token you already have.** For
 the first key that is an Auth0 token, which means a browser login; the
 dashboard has a button for it (`generateApiKey`,
-`dashboard/src/helpers/api.ts:292`). After that a key can mint further keys
-*if* it holds `auth:write`, and only ever narrower ones (see Scopes). An agent
+`dashboard/src/helpers/api.ts`). After that a key can mint further keys *if*
+it holds `auth:write`, and only ever narrower ones (see Scopes). An agent
 cannot mint its own first key; a human hands it one.
 
-The key is an HS256 JWT carrying `iss`, `aud`, `iat`, `exp`, `jti`, `sub` (the
-user id), `type: "api_key"`, `https://vlab.digital/token-name`,
-`https://vlab.digital/token-version: 2` and, when scoped,
-`https://vlab.digital/scopes`. Send it as `Authorization: Bearer <token>` on
-every request. `verify_tokens` (`auth.py`) tries the Auth0 RS256 verifier
-first and falls back to the HS256 API-key verifier, so every route on this
-service accepts either.
+The key is an opaque `vlab_<public id>_<secret>` token — not a JWT, signed
+with nothing, and carrying no PII. The public id is the handle the routes
+below address and the one the dashboard shows (`vlab_k7Q2mX9a…`); it is not
+secret. Send the whole token as `Authorization: Bearer <token>` on every
+request. The secret exists once, in the `201` above: the server stores only
+`SHA-256(secret)`, copies the reveal response nowhere else, and cannot
+show it again. `verify_tokens` (`auth.py`) dispatches on the `vlab_` prefix —
+a JWT-shaped bearer that is not an Auth0 token stopped verifying when the
+HS256 acceptance path was deleted (the api_keys v2 cutover), so any key from
+before that cutover is a `401` and must be reissued.
 
 ### What the key is
 
-Since `20260904000000_api_token_hardening` (adopt v0.1.83) a key is a JWT
-**plus a row** in `credentials` (`entity = "api_token"`, `key = <name>`, the
-`jti` in `details`). The token itself is never stored. Validity is positive: a
-key is live iff its row is live, so the row is the only thing that has to be
-deleted to kill it, and there is no denylist to keep complete. The whole model
-is written up at the top of `api_keys.py`; what matters to a caller:
+A row in `api_keys` (`devops/migrations/20261206000001_api_keys.up.sql`):
+SHA-256 of the secret, the name, explicit scopes, `created_at`, `expires_at`,
+`last_used_at`, and `revoked_at` (null while live). Validity is positive: a
+key is live iff its row is live, so there is no denylist to keep complete,
+and the whole model is written up at the top of `api_keys.py`. What matters
+to a caller:
 
-- **Expiry.** Every key has an `exp`. Default 90 days, `expires_in_days` up to
-  365. An expired key is `401`.
-- **Revocation.** `DELETE /users/api-keys/{id}` — the `id` from the mint
-  response, which is the `jti`. `204`; `404` if the id is not one of *your*
-  live keys (never `403`, so it does not confirm someone else's key exists).
-  The revoking replica drops the key immediately; **other replicas keep
-  honouring it for up to 30 seconds** (`CACHE_TTL_SECONDS`), because row
-  lookups — including misses — are cached in-process. Treat revocation as
-  "dead within a minute".
-- **Scopes.** Optional, and absent means unrestricted. Details below.
+- **Expiry.** Every key dies 365 days after mint, with no per-key knob. An
+  expired key is `401`.
+- **Revocation.** `DELETE /users/api-keys/{public id}` — soft: the row stays
+  for audit and frees the name. `204`; `404` if the id is not one of *your*
+  keys (never `403`, so it does not confirm someone else's key exists);
+  a second DELETE on a revoked key is still `204`. The revoking replica drops
+  the key immediately; **other replicas keep honouring it for up to 30
+  seconds** (`CACHE_TTL_SECONDS`), because row lookups — including misses —
+  are cached in-process. Treat revocation as "dead within a minute".
+- **Rotation.** `POST /users/api-keys/{public id}/rotate` — a new secret on
+  the same row: the `201` body carries it once, and the name, public id,
+  scopes and expiry are untouched. The old secret dies immediately on the
+  rotating replica and within 30 seconds everywhere else; there is no grace
+  period (overlap is what minting a second key is for).
+- **Scopes.** Always explicit; details below.
+- **Renaming and narrowing.** `PATCH /users/api-keys/{public id}` with
+  `{name}` and/or `{scopes}` renames and/or narrows — a scope the row does
+  not already grant is a `400` and leaves the row unchanged. Narrowing takes
+  effect without reissuing the token.
 - **Listing.** `GET /users/api-keys` →
-  `{"data": {"keys": [{id, name, scopes, created, expires_at, expired}],
-  "legacy_revocations": [{name, created}]}}`. Needs `auth:read`.
+  `{"data": {"keys": [{id, name, scopes, created, expires_at, expired,
+  revoked, last_used_at, revoked_at}]}}`. Needs `auth:read`; revoked keys
+  appear only behind `?include_revoked=true`.
 
 **Scopes** are `<resource>:<action>` with resources `studies`, `responses`,
 `stats`, `optimize`, `meta`, `auth` and actions `read`, `write`, `*`; the bare
@@ -136,7 +160,7 @@ needs which is `required_scope` in `api_keys.py`:
 | `…/{slug}/recruitment-stats`, `…/segments-progress`, `…/cost-over-time` | `stats` |
 | `/{org}/optimize/…` (plan, instruction, errors) | `optimize` |
 | `/{org}/meta/…` (the Meta Graph proxy, §2.5) | `meta` |
-| `/users/api-key`, `/users/api-keys/…` | `auth` |
+| `/users/api-keys`, and everything under them | `auth` |
 
 `studies` and `responses` are separate on purpose: configuration is the
 researcher's work, ad-attributions are respondent-level records. `optimize` is
@@ -154,49 +178,27 @@ Enforcement is a middleware that runs *before routing*, and it **fails
 closed**: a scoped key on a path the table above does not classify is
 `403 {"detail": "This API key is not scoped for <path>"}`, even if the route
 would otherwise accept it. A scoped key on a classified path it lacks is
-`403 {"detail": "This API key is not scoped for studies:write"}`. Unscoped keys
-and Auth0 sessions never see either. For an agent authoring a study, the useful
+`403 {"detail": "This API key is not scoped for studies:write"}`. Full-access
+(`["*"]`) keys and Auth0 sessions never see either. For an agent authoring a study, the useful
 grant is `["studies:write", "meta:read", "optimize:read"]`: read Meta for the
 ad account, template targeting and creative blob, write every section, run the
 plan endpoint, and be unable to launch ads, read respondents, or mint keys.
 
-Narrowing an existing key does not need a reissue — the row's scopes win over
-the token's when they differ (`effective_scopes`) — but there is no endpoint
-for it; that is a SQL edit.
-
-### Keys minted before 2026-09-04
-
-Everything above applies to keys carrying `token-version: 2`. Keys minted
-before the hardening deploy carry no version claim, and vlab never stored
-anything for them, so they take a **legacy path** that is exactly the old
-behaviour: no row required, no expiry, no scopes, no listing. They remain
-permanent, unrestricted credentials for the account until reissued.
-
-The one lever a legacy key has is a tombstone by name:
-
-```
-POST /users/api-keys/legacy-revocations   { "name": "old-agent-key" }
-201 { "name": "old-agent-key", "created": "…" }
-```
-
-It denies every legacy key of yours whose `token-name` claim is that name.
-Names were never unique before the migration, so two legacy keys both called
-`agent` die together or not at all; that errs toward denying, which is the
-right direction. There is deliberately no un-revoke. The real fix for a legacy
-key is to revoke it by name and mint a v2 key in its place — and if you were
-handed a key before that date, ask for a reissued one, because nothing you can
-do makes the old one expire.
+Narrowing an existing key no longer needs a SQL edit —
+`PATCH /users/api-keys/{public id}` (narrow-only) is above.
 
 ### Failures
 
-A token that verifies as neither Auth0 nor an API key is
+A token that verifies as neither Auth0 nor a live API key is
 `401 {"detail": "Could not validate credentials"}` with a
 `WWW-Authenticate: Bearer` header (`adopt/adopt/server/deps.py`). The response
-never distinguishes which verifier rejected it, **nor why** — signature, wrong
-audience, expired, revoked and tombstoned all collapse to the same body. If a
+never distinguishes which verifier rejected it, **nor why** — malformed,
+expired, revoked and the wrong secret all collapse to the same body. If a
 key stops working, `GET /users/api-keys` with a working credential tells you
-whether it is still listed and whether `expired` is set; a `401` on that call
-too means the key is gone.
+whether it is still listed and whether `expired` or `revoked` is set; a `401`
+on that call too means the key is gone (or, since the v2 cutover, was one of
+the pre-cutover HS256 keys — those must be replaced, there is nothing to
+revive).
 
 A `403` is always a scope problem. The body names the scope or path that was
 wanted, or, when minting, says the requested scopes exceed the caller's.

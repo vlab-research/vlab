@@ -1,16 +1,15 @@
 package accounts
 
 import (
-	"net/http"
 	"github.com/gin-gonic/gin"
 	"github.com/vlab-research/vlab/api/internal/helpers"
 	"github.com/vlab-research/vlab/api/internal/server/middleware/auth"
 	"github.com/vlab-research/vlab/api/internal/storage"
-	"github.com/vlab-research/vlab/api/internal/types"
+	"net/http"
 )
 
 type listResponse struct {
-	Data       []types.Account                `json:"data"`
+	Data       []PublicAccount                `json:"data"`
 	Pagination helpers.ListResponsePagination `json:"pagination"`
 }
 
@@ -20,7 +19,7 @@ func ListHandler(r storage.Repositories) gin.HandlerFunc {
 		p := helpers.NewPagination()
 		err := p.ParseQueryParams(ctx)
 		if err != nil {
-			ctx.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			helpers.RespondError(ctx, http.StatusBadRequest, "invalid_request", "The pagination parameters are not valid")
 			return
 		}
 		accType := ctx.DefaultQuery("type", "not set")
@@ -33,8 +32,13 @@ func ListHandler(r storage.Repositories) gin.HandlerFunc {
 		)
 
 		if err != nil {
-			ctx.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			helpers.RespondError(ctx, http.StatusInternalServerError, "internal_error", "The accounts could not be listed")
 			return
+		}
+
+		public := make([]PublicAccount, len(accounts))
+		for i, a := range accounts {
+			public[i] = newPublicAccount(a)
 		}
 
 		var nextCursor *string
@@ -43,7 +47,7 @@ func ListHandler(r storage.Repositories) gin.HandlerFunc {
 		}
 
 		ctx.JSON(http.StatusOK, listResponse{
-			Data: accounts,
+			Data: public,
 			Pagination: helpers.ListResponsePagination{
 				NextCursor: nextCursor,
 			},

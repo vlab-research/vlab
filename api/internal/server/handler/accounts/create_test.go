@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+
 	"github.com/stretchr/testify/require"
 	"github.com/vlab-research/vlab/api/internal/testhelpers"
 	"github.com/vlab-research/vlab/api/internal/types"
@@ -11,13 +12,10 @@ import (
 
 func TestHandler_Account_Create(t *testing.T) {
 	assert := require.New(t)
-	userId := "auth0|61916c1dab79c900713936de"
-	entity := "fly"
-	authType := types.AccountType(entity)
-
+	userId := testhelpers.CurrentUserID
 
 	testcases := []struct {
-		account        types.Account
+		account        interface{}
 		description    string
 		expectedStatus int
 		expectedRes    string
@@ -26,7 +24,7 @@ func TestHandler_Account_Create(t *testing.T) {
 			account: types.Account{
 				UserID:   userId,
 				Name:     "fly123",
-				AuthType: authType,
+				AuthType: "fly",
 				Account: []byte(`
 					{
 						"createdAt": null,
@@ -37,51 +35,14 @@ func TestHandler_Account_Create(t *testing.T) {
 					`),
 			},
 			expectedStatus: 201,
-			expectedRes:    `{"data":{"userId":"auth0|61916c1dab79c900713936de","name":"fly123","authType":"fly","connectedAccount":{"createdAt":null,"credentials":{"api_key":"supersecret"}}}}`,
-			description:    "return 200 for valid fly account",
+			expectedRes:    `{"data":{"name":"fly123","authType":"fly"}}`,
+			description:    "return 201 for a valid fly account, echoing no material back",
 		},
 		{
-			expectedStatus: 400,
-			expectedRes:    `{"error":"Key: 'Account.AuthType' Error:Field validation for 'AuthType' failed on the 'required' tag"}`,
-			description:    "return 400 for invalid fly account",
-			account: types.Account{
-				UserID: userId,
-				Name:   "fly123",
-				Account: []byte(`
-					{
-						"createdAt": null,
-						"credentials": {
-							"api_key": "supersecret"
-						}
-					}
-					`),
-			},
-		},
-		{
-			expectedStatus: 400,
-			expectedRes:    `{"error":"Invalid is an unknown account type"}`,
-			description:    "return 400 for unknown account type",
-			account: types.Account{
-				UserID: userId,
-				Name:   "Invalid",
-				Account: []byte(`
-					{
-						"createdAt": null,
-						"credentials": {
-							"api_key": "supersecret"
-						}
-					}
-					`),
-			},
-		},
-		{
-			expectedStatus: 201,
-			expectedRes:    `{"data":{"userId":"auth0|61916c1dab79c900713936de","name":"typeform-test","authType":"typeform","connectedAccount":{"createdAt":null,"credentials":{"key":"supersecret"}}}}`,
-			description:    "return 201 for valid typeform account",
 			account: types.Account{
 				UserID:   userId,
 				Name:     "typeform-test",
-				AuthType: authType,
+				AuthType: "typeform",
 				Account: []byte(`
 					{
 						"createdAt": null,
@@ -91,56 +52,145 @@ func TestHandler_Account_Create(t *testing.T) {
 					}
 					`),
 			},
+			expectedStatus: 201,
+			expectedRes:    `{"data":{"name":"typeform-test","authType":"typeform"}}`,
+			description:    "return 201 for a valid typeform account",
 		},
 		{
-			expectedStatus: 201,
-			expectedRes:    `{"data":{"userId":"auth0|61916c1dab79c900713936de","name":"alchemer*!","authType":"alchemer","connectedAccount":{"createdAt":null,"credentials":{"api_token":"supersecret","api_token_secret":"supersecret"}}}}`,
-			description:    "return 201 for valid alchemer account",
 			account: types.Account{
 				UserID:   userId,
-				Name:     "alchemer*!",
-				AuthType: authType,
+				Name:     "invalid-creds",
+				AuthType: "fly",
 				Account: []byte(`
 					{
 						"createdAt": null,
 						"credentials": {
-							"api_token": "supersecret",
-							"api_token_secret": "supersecret"
+							"api_key": 5
 						}
 					}
 					`),
 			},
+			expectedStatus: 400,
+			expectedRes:    `{"error":{"message":"The submitted credentials are not valid for this account type","code":"invalid_request"}}`,
+			description:    "return 400 when the credentials are not valid",
 		},
 		{
-			expectedStatus: 201,
-			expectedRes:    `{"data":{"userId":"auth0|61916c1dab79c900713936de","name":"Facebook","authType":"facebook","connectedAccount":{"createdAt":null,"credentials":{"token":"supersecret"}}}}`,
-			description:    "return 201 for valid Facebook account",
 			account: types.Account{
 				UserID:   userId,
-				Name:     "Facebook",
-				AuthType: authType,
+				Name:     "",
+				AuthType: "fly",
+				Account: []byte(`
+					{
+						"createdAt": null,
+						"credentials": {
+							"api_key": "supersecret"
+						}
+					}
+					`),
+			},
+			expectedStatus: 400,
+			expectedRes:    `{"error":{"message":"The account is missing required fields","code":"invalid_request"}}`,
+			description:    "return 400 when the name is missing",
+		},
+		{
+			account: types.Account{
+				UserID:   userId,
+				Name:     "Invalid",
+				AuthType: "Invalid",
+				Account: []byte(`
+					{
+						"createdAt": null,
+						"credentials": {
+							"api_key": "supersecret"
+						}
+					}
+					`),
+			},
+			expectedStatus: 400,
+			expectedRes:    `{"error":{"message":"'Invalid' is not an accepted account type","code":"invalid_request"}}`,
+			description:    "return 400 for an unknown account type",
+		},
+		{
+			account: types.Account{
+				UserID:   userId,
+				Name:     "agent",
+				AuthType: "api_key",
 				Account: []byte(`
 					{
 						"createdAt": null,
 						"credentials": {
 							"token": "supersecret",
+							"id": "42"
 						}
 					}
 					`),
 			},
+			expectedStatus: 400,
+			expectedRes:    `{"error":{"message":"'api_key' is not an accepted account type","code":"invalid_request"}}`,
+			description:    "return 400 for the api_key authType",
+		},
+		{
+			account: types.Account{
+				UserID:   userId,
+				Name:     "legacy-agent",
+				AuthType: "api_token",
+				Account: []byte(`
+					{
+						"createdAt": null,
+						"credentials": {
+							"token": "supersecret",
+							"id": "42"
+						}
+					}
+					`),
+			},
+			expectedStatus: 400,
+			expectedRes:    `{"error":{"message":"'api_token' is not an accepted account type","code":"invalid_request"}}`,
+			description:    "return 400 for the api_token authType",
 		},
 	}
 
 	for _, tc := range testcases {
-		t.Run(fmt.Sprintf("should  %s", tc.description),
+		t.Run(fmt.Sprintf("should %s", tc.description),
 			func(t *testing.T) {
+				testhelpers.DeleteAllStudies(t)
+				testhelpers.DeleteAllUsers(t)
 				testhelpers.DeleteAllAccounts(t)
+				testhelpers.CreateUser(t)
 				res := createAccountRequest(t, tc.account)
 				assert.Contains(tc.expectedRes, res.Body)
-				assert.Equal(res.StatusCode, tc.expectedStatus)
+				assert.Equal(tc.expectedStatus, res.StatusCode)
+				assert.NotContains(res.Body, "supersecret")
 			})
 	}
 
+}
+
+func TestHandler_Account_Create_RejectsKeyRows(t *testing.T) {
+	assert := require.New(t)
+
+	testhelpers.DeleteAllStudies(t)
+	testhelpers.DeleteAllUsers(t)
+	testhelpers.DeleteAllAccounts(t)
+	testhelpers.CreateUser(t)
+
+	for _, authType := range []string{"api_key", "api_token", "api_token_revoked"} {
+		res := createAccountRequest(t, types.Account{
+			Name:     fmt.Sprintf("rejected-%s", authType),
+			AuthType: types.AccountType(authType),
+			Account:  []byte(`{"createdAt": null, "credentials": {"token": "supersecret", "id": "42"}}`),
+		})
+		assert.Equal(400, res.StatusCode)
+	}
+
+	r := testhelpers.GetRepositories()
+	var count int
+	err := r.Db.QueryRow(
+		"SELECT count(*) FROM credentials WHERE user_id = $1 AND entity IN ('api_key', 'api_token', 'api_token_revoked')",
+		testhelpers.CurrentUserID,
+	).Scan(&count)
+	assert.NoError(err)
+	assert.Equal(0, count)
 }
 
 func createAccountRequest(t *testing.T, a interface{}) testhelpers.Response {

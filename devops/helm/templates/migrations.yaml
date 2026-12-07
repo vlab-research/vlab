@@ -11,9 +11,16 @@
 # *where* it points; the image is *what* the schema is, values are the target.
 #
 # Separation of concerns:
-#   what (schema vN)      -> the tagged image (.Values.migrations)
-#   where (host/port/db, credentials) -> .Values.db
-#   when (hook wiring)    -> this template, stable
+#     what (schema vN)      -> the tagged image (.Values.migrations)
+#     where (host/port/db, credentials) -> .Values.db
+#     when (hook wiring)    -> this template, stable
+#
+# The connection is TLS (verify-full) with the cluster CA mounted from
+# .Values.db.caSecret: password auth over a plaintext connection is rejected
+# by the secure cluster (SQLSTATE 28000, "authentication rejected by
+# configuration"), so `sslmode=disable` stopped working when the shared CRDB
+# was last restarted. The CA is mounted, never inlined, and sslrootcert points
+# at the mounted file.
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -49,9 +56,22 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.db.passwordSecret.name }}
                   key: {{ .Values.db.passwordSecret.key }}
+          volumeMounts:
+            - name: db-ca
+              mountPath: /certs/db-ca
+              readOnly: true
           args:
             - -path
             - /migrations
             - -database
+            {{- if .Values.db.caSecret }}
+            - "cockroach://{{ .Values.db.user }}:$(DB_PASSWORD)@{{ .Values.db.host }}:{{ .Values.db.port }}/{{ .Values.db.name }}?sslmode={{ .Values.db.sslmode }}&sslrootcert=/certs/db-ca/{{ .Values.db.caSecret.key }}"
+            {{- else }}
             - "cockroach://{{ .Values.db.user }}:$(DB_PASSWORD)@{{ .Values.db.host }}:{{ .Values.db.port }}/{{ .Values.db.name }}?sslmode={{ .Values.db.sslmode }}"
+            {{- end }}
             - up
+      volumes:
+        - name: db-ca
+          secret:
+            secretName: {{ .Values.db.caSecret.name }}
+

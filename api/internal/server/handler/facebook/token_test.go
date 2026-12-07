@@ -19,16 +19,16 @@ func TestGenerateTokenHandler(t *testing.T) {
 		expectedRes    string
 	}{
 		{
-			description:    "201 with valid code",
+			description:    "201 with valid code, echoing no token back",
 			code:           "valid",
 			expectedStatus: 201,
-			expectedRes:    `{"data":{"userId":"auth0|61916c1dab79c900713936de","authType":"facebook","name":"Facebook","connectedAccount":{"createdAt":0,"credentials":{"expires_in":5181452,"access_token":"supersecret","token_type":"bearer"}}}}`,
+			expectedRes:    `{"data":{"name":"Facebook","authType":"facebook"}}`,
 		},
 		{
-			description:    "400 with invalid code",
+			description:    "400 with invalid code, without the SDK error",
 			code:           "invalid",
 			expectedStatus: 400,
-			expectedRes:    `{"error":"facebook: fail to parse Facebook response with error facebook: empty response from Facebook"}`,
+			expectedRes:    `{"error":{"message":"The Facebook authorization code could not be exchanged","code":"invalid_request"}}`,
 		},
 	}
 	for _, tc := range testcases {
@@ -37,6 +37,7 @@ func TestGenerateTokenHandler(t *testing.T) {
 				res := generateTokenRequest(t, tc.code)
 				assert.Equal(tc.expectedRes, res.Body)
 				assert.Equal(tc.expectedStatus, res.StatusCode)
+				assert.NotContains(res.Body, "supersecret")
 			})
 	}
 }

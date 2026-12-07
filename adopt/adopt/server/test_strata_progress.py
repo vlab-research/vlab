@@ -42,7 +42,7 @@ os.environ["FACEBOOK_APP_ID"] = "test-app-id"
 os.environ["FACEBOOK_APP_SECRET"] = "test-app-secret"
 
 from . import api_keys as ak  # noqa: E402
-from .auth import DifferentAuthError, generate_api_token  # noqa: E402
+from .auth import DifferentAuthError  # noqa: E402
 from .server import app  # noqa: E402
 
 client = TestClient(app)
@@ -471,7 +471,7 @@ def no_auth0():
 
 def test_a_stats_read_key_reaches_this_route(org, study, no_auth0):
     _report(study, {"s": FULL})
-    token, _ = generate_api_token(user_id=USER, name="stats", scopes=["stats:read"])
+    token, _ = ak.issue_api_key(user_id=USER, name="stats", scopes=["stats:read"])
 
     res = client.get(
         f"/{org}/studies/foo-study/strata-progress",
@@ -486,7 +486,7 @@ def test_a_studies_read_key_is_denied_and_told_which_scope(org, study, no_auth0)
     """The same distinction `recruitment-stats` draws: study structure is not
     respondent counts and spend."""
     _report(study, {"s": FULL})
-    token, _ = generate_api_token(user_id=USER, name="ro", scopes=["studies:read"])
+    token, _ = ak.issue_api_key(user_id=USER, name="ro", scopes=["studies:read"])
 
     res = client.get(
         f"/{org}/studies/foo-study/strata-progress",

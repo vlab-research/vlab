@@ -1556,8 +1556,8 @@ def test_keys_list_shows_scopes_and_expiry(runner, obj):
     clear_api_key_cache()
     obj["client"].request(
         "POST",
-        "/users/api-key",
-        json={"name": "agent", "scopes": ["studies:write"], "expires_in_days": 30},
+        "/users/api-keys",
+        json={"name": "agent", "scopes": ["studies:write"]},
     )
 
     res = run(runner, obj, "keys", "list")
@@ -1571,7 +1571,9 @@ def test_keys_revoke(runner, obj):
     from ..server.api_keys import clear_api_key_cache
 
     clear_api_key_cache()
-    minted = obj["client"]._data("POST", "/users/api-key", json={"name": "agent"})
+    minted = obj["client"]._data(
+        "POST", "/users/api-keys", json={"name": "agent", "scopes": ["studies:read"]}
+    )
 
     res = run(runner, obj, "keys", "revoke", minted["id"], "--yes")
 
