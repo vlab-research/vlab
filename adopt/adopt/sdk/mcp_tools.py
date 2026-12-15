@@ -106,8 +106,9 @@ MAX_DIFF_LEAVES = 100
 
 # The scope each tool needs, evaluated per call on the remote transport by
 # `server/mcp_server.py` with `api_keys.scopes_allow` -- the same function the
-# routes use, so `write` implies `read` and an absent scopes claim is
-# unrestricted. `None` means the tool is PURE: it computes and reads nothing.
+# routes use, so `write` implies `read`. That transport serves API keys only, so
+# every caller it checks has a scope list. `None` means the tool is PURE: it
+# computes and reads nothing.
 #
 # A tool missing from this table is DENIED, never allowed by default
 # (§16.3). `test_mcp_tools` introspects the registered server and fails on a
