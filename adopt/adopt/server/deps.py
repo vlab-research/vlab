@@ -41,7 +41,8 @@ async def get_current_user(
         headers={"WWW-Authenticate": "Bearer"},
     )
     try:
-        payload = verify_tokens(token)
+        # In a thread: verification can fetch the JWKS or query the database.
+        payload = await asyncio.to_thread(verify_tokens, token)
         user: str = payload.get("sub")
 
         if user is None:

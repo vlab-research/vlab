@@ -600,7 +600,7 @@ class MCPEndpoint:
         # tool is called -- which a GET never does. A key with an empty scopes
         # list, which is denied every tool there is, could exhaust the worker.
         #
-        # Checked BEFORE authentication on purpose: `verify_tokens` fetches
+        # Checked BEFORE authentication on purpose: `verify_tokens` can fetch
         # Auth0's JWKS over the network for an RS256 token, so answering a
         # method this endpoint does not serve should not cost an outbound
         # request. `mount()` also declares `methods=["POST"]`, which makes
