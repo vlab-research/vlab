@@ -2193,6 +2193,11 @@ same descriptions and schemas as the local transport — a test diffs them. (No
 count here: it goes stale. This sentence said "sixteen" until 2026-09-08, by
 which time there were twenty-six.)
 
+**Claude custom connectors (claude.ai and Claude Desktop)** can connect to
+`POST /mcp` by pasting the server URL into the connector dialog and entering an
+API key as a static `Authorization: Bearer` header. See https://vlab.digital/docs/agents/
+for step-by-step instructions and details about plan limits (Free plan: one connector).
+
 `/mcp` does **not** appear in `/openapi.json` or `/docs`. That is deliberate:
 the OpenAPI document describes this service's REST surface, and MCP describes
 itself through `tools/list`.
