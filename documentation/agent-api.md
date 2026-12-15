@@ -208,8 +208,10 @@ on that call too means the key is gone (or, since the v2 cutover, was one of
 the pre-cutover HS256 keys — those must be replaced, there is nothing to
 revive).
 
-A `403` is always a scope problem. The body names the scope or path that was
-wanted, or, when minting, says the requested scopes exceed the caller's.
+A `403` is a scope problem: the body names the scope or path that was wanted,
+or, when minting, says the requested scopes exceed the caller's. The one other
+`403` is `POST /mcp` refusing a credential that is not an API key
+(`"code": "api_key_required"`, §6b).
 
 ---
 
@@ -2174,7 +2176,24 @@ terminal looks like a hang. That is correct: it is waiting for a client.
 
 ### Using `POST /mcp`
 
-Streamable HTTP, stateless, under the same bearer token as every other route.
+Streamable HTTP, stateless, under a `vlab_` API key sent the same way as on
+every other route. **It accepts API keys only.** The REST routes also accept the
+dashboard's Auth0 session, and treat it as unrestricted, but `POST /mcp`
+refuses any bearer that is not a `vlab_` key, before verifying it:
+
+```
+403 {"detail": "The Virtual Lab MCP endpoint accepts API keys only. Create a key
+               on the Access page of the Virtual Lab dashboard, ...",
+     "code": "api_key_required"}
+```
+
+The per-tool check needs a scope list, and only an API key carries one; a
+session without one would otherwise reach every tool. `403` rather than `401`
+because MCP clients answer a `401` by starting a sign-in, and no sign-in
+produces an API key. A `vlab_` key that is unknown, revoked or expired is still
+the ordinary `401` (see Failures). Create keys on the dashboard's **Access**
+page.
+
 Stateless means a `tools/call` needs no `initialize` handshake first, so a
 client with no MCP library at all can use it:
 
@@ -2300,11 +2319,12 @@ exactly as it does for `vlab push`.
 
 On `POST /mcp` every tool call arrives as a POST to one path, so the path-based
 check of the Authentication section can say nothing useful about it. `/mcp` is
-therefore a *delegated* route — any authenticated key reaches it — and the
-table above is enforced per call, with the same algebra as everywhere else:
-`write` implies `read`, `*` is everything, and **a key with no scopes claim is
-unrestricted**. A key that lacks a scope gets a *tool* error naming it, not a
-403, so an agent can report what to ask for:
+therefore a *delegated* route — any API key reaches it — and the table above
+is enforced per call, with the same algebra as everywhere else: `write` implies
+`read` and `*` is everything. A caller with no scope list never gets this far
+(see "Using `POST /mcp`"), and if one did, every tool would refuse it. A key
+that lacks a scope gets a *tool* error naming it, not a 403, so an agent can
+report what to ask for:
 
 ```
 Error executing tool apply_instruction: This API key is not scoped for
@@ -2420,6 +2440,14 @@ client.
 ---
 
 ## 8. What landed recently
+
+### `POST /mcp` accepts API keys only
+
+`POST /mcp` refuses any bearer that is not a `vlab_` API key with
+`403 {"detail": "...accepts API keys only...", "code": "api_key_required"}`,
+and the per-tool check treats a missing scope list as deny. The REST routes are
+unchanged: a dashboard session is still unrestricted on them. Every API key already carries
+an explicit scope list, so no key loses access. See §6b, "Using `POST /mcp`".
 
 ### 2026-09-08 — `strata-progress`: the optimizer's per-stratum plan, over an API key
 
