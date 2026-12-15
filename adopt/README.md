@@ -711,6 +711,32 @@ The click-to-WhatsApp sections of `adopt/adopt/test_marketing.py` — which
 assert against a verbatim copy of fly's regex — and
 `adopt/adopt/test_study_conf.py`.
 
+## Authentication: Auth0 tokens
+
+A bearer token is either a vlab API key (`vlab_` prefix, `server/api_keys.py`)
+or an Auth0 RS256 access token. `verify_tokens` in `server/auth.py` dispatches
+on the prefix. `get_current_user` (`server/deps.py`) calls it in a worker
+thread, because both paths block: the key path queries the database, and the
+Auth0 path can fetch Auth0's JWKS.
+
+Auth0 tokens are verified with PyJWT. `verify_token` looks up the signing key
+by the token's `kid` with a module-level `jwt.PyJWKClient`, then checks the
+RS256 signature and requires `exp`, `iss` (= `AUTH0_DOMAIN`) and `aud`
+(= `AUTH0_AUDIENCE`). The client:
+
+- caches the key set for 10 minutes (`lifespan=600`);
+- fetches with a 5 second timeout;
+- refetches early when a token names an unknown `kid`, at most once per
+  30 seconds (PyJWT's default cooldown).
+
+When the cache has expired and the refetch fails, the token is rejected:
+PyJWKClient does not fall back to the expired keys.
+
+Every rejection is a plain `401` at the HTTP layer. The specific reason is on
+the `AuthError` only. `server/test_auth.py` runs the real `verify_token`
+against a two-key JWKS served on localhost; the other server tests mock
+`verify_token`.
+
 ## Configuration
 
 Some documentation for configuring a vlab study:
