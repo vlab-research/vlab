@@ -4,11 +4,11 @@ Three things are being asserted, and they are of different kinds.
 
 1. **Scopes.** This transport is the only place in the service where a request's
    authorization is decided by something other than its path, so the per-tool
-   check is the whole security story: a key lacking a scope must get a TOOL
-   error naming it (not a transport error, which tells an agent nothing it can
-   act on), a key with no scopes claim must pass, the pure tools must pass for
-   anyone, and a tool with no entry in `TOOL_SCOPES` must be denied. These need
-   no database and run everywhere.
+   check is the whole security story: only an API key is served (a dashboard
+   token is a 403 that says so), a key lacking a scope must get a TOOL error
+   naming it (not a transport error, which tells an agent nothing it can act
+   on), the pure tools must pass for any key, and a tool with no entry in
+   `TOOL_SCOPES` must be denied. These need no database and run everywhere.
 
 2. **Drift.** The tool list and the descriptions have to be identical over stdio
    and over HTTP. They are the same module, so this can only fail if somebody
@@ -57,13 +57,17 @@ from .deps import User  # noqa: E402
 
 USER = "test|mcp"
 
+# Shaped like an API key, so the endpoint's API-key gate lets it through to the
+# stubbed authentication.
+STUB_KEY = "vlab_stub"
+
 
 # --------------------------------------------------------------------------
 # Driving the transport
 # --------------------------------------------------------------------------
 
 
-def rpc(client: TestClient, method: str, params: Any = None, token: str = "tok"):
+def rpc(client: TestClient, method: str, params: Any = None, token: str = STUB_KEY):
     """One JSON-RPC call over streamable HTTP. Returns the decoded `result`.
 
     Stateless, so there is no `initialize` handshake and no session id: each
@@ -99,7 +103,7 @@ def result_of(response) -> Dict[str, Any]:
     raise AssertionError(f"no SSE data frame in: {response.text!r}")
 
 
-def call_tool(client: TestClient, name: str, arguments: Dict[str, Any], token="tok"):
+def call_tool(client: TestClient, name: str, arguments: Dict[str, Any], token=STUB_KEY):
     """Returns `(payload, is_error)`. A tool error is a RESULT, not a fault."""
     result = result_of(
         rpc(client, "tools/call", {"name": name, "arguments": arguments}, token)
@@ -190,6 +194,24 @@ def test_a_non_bearer_scheme_is_a_403(stub_client):
     assert response.json()["detail"] == "Invalid authentication credentials"
 
 
+@pytest.mark.parametrize("token", ["eyJhbGciOiJSUzI1NiJ9.e30.sig", "tok"])
+def test_anything_but_an_api_key_is_a_403_that_says_to_use_one(stub_client, token):
+    """A dashboard login has no scope list, so there is nothing to check a tool
+    against. 403, not 401: MCP clients answer a 401 by starting a sign-in, and
+    no sign-in produces an API key. Refused before verification, so the answer
+    is the same whether or not the token would have verified."""
+    app, patches = with_scopes(stub_client, None)
+    with patches[0] as get_user, patches[1], patches[2], TestClient(app) as client:
+        response = rpc(client, "tools/list", token=token)
+
+    assert response.status_code == 403
+    body = response.json()
+    assert body["code"] == "api_key_required"
+    assert "accepts API keys only" in body["detail"]
+    assert "Access page" in body["detail"]
+    assert get_user.call_count == 0
+
+
 # --------------------------------------------------------------------------
 # POST only
 # --------------------------------------------------------------------------
@@ -220,7 +242,7 @@ def test_only_post_is_served(stub_client, method):
         response = getattr(client, method)(
             "/mcp",
             headers={
-                "Authorization": "Bearer tok",
+                "Authorization": f"Bearer {STUB_KEY}",
                 "Accept": "text/event-stream",
             },
             timeout=10,
@@ -313,20 +335,28 @@ def test_write_implies_read_here_as_it_does_on_the_routes(stub_client):
     assert "reached the backend: get_confs" in message
 
 
-def test_a_key_with_no_scopes_claim_is_unrestricted(stub_client):
-    """The rule that stops every key issued before scopes existed from
-    breaking. It holds here too, or the remote transport would be stricter than
-    the routes."""
+def test_a_caller_with_no_scope_list_is_denied_every_tool(stub_client):
+    """The second line behind the API-key gate: should a caller without a scope
+    list ever reach a tool, it is refused, not given everything."""
     app, patches = with_scopes(stub_client, None)
     with patches[0], patches[1], patches[2], TestClient(app) as client:
         message, is_error = call_tool(
             client, "apply_instruction", {"org": "o", "slug": "s", "index": 0}
         )
 
-    assert "not scoped" not in message
+    assert is_error
+    assert "accepts API keys only" in message
 
 
-@pytest.mark.parametrize("scopes", [None, [], ["studies:read"], ["meta:read"]])
+def test_the_authorizer_denies_every_tool_to_no_scope_list():
+    authorize = ms.authorizer(None)
+
+    for name in mt.TOOL_SCOPES:
+        with pytest.raises(mt.ScopeError, match="accepts API keys only"):
+            authorize(name)
+
+
+@pytest.mark.parametrize("scopes", [[], ["studies:read"], ["meta:read"]])
 def test_the_pure_tools_pass_for_any_key(stub_client, scopes):
     """`compile_strata` and `extract_targeting` read nothing and write nothing,
     so gating them would be a permission with nothing behind it -- and an
@@ -341,10 +371,10 @@ def test_the_pure_tools_pass_for_any_key(stub_client, scopes):
     assert payload["strata"] == []
 
 
-def test_a_tool_with_no_scope_entry_is_denied_even_for_an_unrestricted_key():
+def test_a_tool_with_no_scope_entry_is_denied_even_for_a_full_access_key():
     """Fail closed. A tool registered without a decision about its scope has to
     be unreachable, not reachable by everyone."""
-    authorize = ms.authorizer(None)
+    authorize = ms.authorizer(["*"])
 
     with pytest.raises(mt.ScopeError, match="no declared scope"):
         authorize("a_tool_nobody_classified")
@@ -1136,3 +1166,29 @@ def test_a_read_only_key_can_discover_but_a_meta_key_cannot(app_client, org):
 
     assert is_error
     assert "studies:read" in message
+
+
+def test_a_dashboard_session_is_refused_on_mcp_and_served_on_the_routes(db, org):
+    """The same Auth0 session, two answers: `/mcp` serves API keys only, and the
+    routes go on treating a dashboard session as unrestricted, which the
+    dashboard depends on."""
+    from .server import app
+
+    dashboard = {"Authorization": "Bearer eyJhbGciOiJSUzI1NiJ9.e30.sig"}
+    with patch("adopt.server.auth.verify_token", return_value={"sub": USER}):
+        with TestClient(app, raise_server_exceptions=False) as client:
+            refused = client.post(
+                "/mcp",
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                headers={
+                    **dashboard,
+                    "Accept": "application/json, text/event-stream",
+                },
+            )
+            studies = client.get(f"/{org}/studies", headers=dashboard)
+            keys = client.get("/users/api-keys", headers=dashboard)
+
+    assert refused.status_code == 403
+    assert refused.json()["code"] == "api_key_required"
+    assert studies.status_code == 200, studies.text
+    assert keys.status_code == 200, keys.text

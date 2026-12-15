@@ -31,8 +31,19 @@ nothing useful about a request here; that is why `/mcp` is a *delegated* route i
 `api_keys.DELEGATED_PATHS` (any authenticated key reaches it) and why
 `mcp_tools.TOOL_SCOPES` is the real check, evaluated per call against the key's
 own scopes with `api_keys.scopes_allow` -- the same function the routes use, so
-`write` implies `read` and an absent scopes claim is unrestricted. A tool with no
-entry in that table is denied, never allowed by default.
+`write` implies `read`. A tool with no entry in that table is denied, never
+allowed by default.
+
+API KEYS ONLY
+-------------
+
+The per-tool check needs a scope list, and only a `vlab_` API key carries one.
+The routes treat an Auth0 dashboard session, which has none, as unrestricted,
+and the dashboard depends on that; here it would mean every tool. So this
+endpoint refuses any bearer that is not a `vlab_` key with a 403 that says so,
+before verifying it, and `authorizer(None)` denies every tool as a second line.
+403 rather than 401 because MCP clients answer a 401 by starting a sign-in, and
+no sign-in produces an API key.
 
 STATELESS
 ---------
@@ -59,13 +70,27 @@ from starlette.routing import Route
 
 from ..sdk.client import http_error
 from ..sdk.mcp_tools import TOOL_SCOPES, ScopeError, ToolEnv, build_server, use
-from .api_keys import scopes_allow, scopes_for_token
+from .api_keys import TOKEN_PREFIX, scopes_allow, scopes_for_token
 from .deps import User, check_org_member, get_current_user
 
 # The path. One constant, because `api_keys.DELEGATED_PATHS` has to agree with
 # it: if the mount moves and the classification does not, every scoped key
 # starts getting a 403 from the middleware instead of reaching a tool.
 MCP_PATH = "/mcp"
+
+# The machine-readable half of the refusal for anything but an API key.
+API_KEY_REQUIRED = "api_key_required"
+
+API_KEY_REQUIRED_MESSAGE = (
+    "The Virtual Lab MCP endpoint accepts API keys only. Create a key on the "
+    "Access page of the Virtual Lab dashboard, choosing the scopes the agent "
+    'needs, and send it as "Authorization: Bearer vlab_...". Dashboard login '
+    "tokens are not accepted here."
+)
+
+
+def is_api_key(token: str) -> bool:
+    return token.startswith(TOKEN_PREFIX)
 
 
 # --------------------------------------------------------------------------
@@ -466,12 +491,14 @@ def _field_errors(exc: Exception) -> Any:
 def authorizer(scopes: Optional[List[str]]):
     """The per-call scope check for one caller's key.
 
-    `scopes is None` means an absent scopes claim, which throughout this scheme
-    means unrestricted -- an Auth0 dashboard session, or a key minted without
-    scopes. It still cannot call a tool that is not in the table.
+    `scopes is None` is a caller with no scope list, which on the routes means
+    an unrestricted dashboard session. Here it denies every tool, pure ones
+    included: this endpoint serves API keys only.
     """
 
     def authorize(tool_name: str) -> None:
+        if scopes is None:
+            raise ScopeError(API_KEY_REQUIRED_MESSAGE)
         if tool_name not in TOOL_SCOPES:
             # Fail closed. A tool registered without an entry is unreachable
             # here rather than reachable by everyone, which is the direction
@@ -625,6 +652,12 @@ class MCPEndpoint:
             )
             return
 
+        # Before verification, so a dashboard token costs no JWKS fetch and its
+        # answer does not depend on whether it would have verified.
+        if not is_api_key(token):
+            await _json(send, 403, API_KEY_REQUIRED_MESSAGE, code=API_KEY_REQUIRED)
+            return
+
         try:
             user = await get_current_user(
                 HTTPAuthorizationCredentials(scheme="Bearer", credentials=token)
@@ -642,14 +675,21 @@ class MCPEndpoint:
 
 
 async def _json(
-    send: Any, status: int, detail: Any, headers: Optional[Dict[str, str]] = None
+    send: Any,
+    status: int,
+    detail: Any,
+    headers: Optional[Dict[str, str]] = None,
+    code: Optional[str] = None,
 ) -> None:
     extra = dict(headers or {})
     if status == 401:
         extra.setdefault("WWW-Authenticate", "Bearer")
+    content: Dict[str, Any] = {"detail": detail}
+    if code is not None:
+        content["code"] = code
     response = JSONResponse(
         status_code=status,
-        content={"detail": detail},
+        content=content,
         headers=extra or None,
     )
     await response(
