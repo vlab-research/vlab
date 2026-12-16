@@ -92,6 +92,23 @@ See the section about [deployment][2] for more information.
 [2]: https://facebook.github.io/create-react-app/docs/deployment
 [3]: https://facebook.github.io/create-react-app/docs/running-tests
 
+## Verified email
+
+Dashboard sessions require a verified email. `sessionGate` in
+`src/helpers/emailVerification.ts` decides, in `App.tsx`, before the
+create-user call: a signed-in user whose ID token lacks `email_verified: true`,
+or whose session the API refuses with a `403` carrying
+`code: "email_unverified"`, gets `pages/VerifyEmailPage` instead of the app.
+`apiRequest` throws an `ApiError` that keeps the status and that code, so the
+refusal is told apart from other `403`s.
+
+The claim is fixed when Auth0 issues a token, so the page's Continue button
+fetches new tokens (`getAccessTokenSilently({ ignoreCache: true })`) and
+retries the create-user call; without an Auth0 session it sends the user to
+log in. When the ID token is already verified but the API refused, the page
+does that once by itself: the access token predates the verification. Sign
+out is the other way back in.
+
 ## Study-conf forms: the ad-attribution halves
 
 Two questions about a recruitment ad's ref, and they are independent. What the

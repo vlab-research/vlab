@@ -1,4 +1,5 @@
 import { fetchWithTimeout } from './http';
+import { ApiError, errorCodeOf } from './emailVerification';
 import {
   CreateApiKeyResponse,
   CampaignsApiResponse,
@@ -437,7 +438,11 @@ const apiRequest = async <ApiResponse>(
       : response.ok;
 
     if (!isExpectedResponse) {
-      throw new Error(await getErrorMessageFor(response, defaultErrorMessage));
+      const { message, code } = await getErrorFor(
+        response,
+        defaultErrorMessage
+      );
+      throw new ApiError(message, response.status, code);
     }
 
     // 204 is no content so we just return an empty type
@@ -500,7 +505,7 @@ const facebookRequest = async <ApiResponse>(
       : response.ok;
 
     if (!isExpectedResponse) {
-      throw new Error(await getErrorMessageFor(response, defaultErrorMessage));
+      throw new Error((await getErrorFor(response, defaultErrorMessage)).message);
     }
 
     // 204 is no content so we just return an empty type
@@ -660,31 +665,38 @@ export const fetchAds = async ({
   });
 };
 
-const getErrorMessageFor = async (
+const getErrorFor = async (
   errorResponse: Response,
   defaultErrorMessage: string
-): Promise<string> => {
+): Promise<{ message: string; code?: string }> => {
   const containsJSON = errorResponse.headers
     .get('content-type')
     ?.includes('application/json');
 
   if (!containsJSON) {
-    return defaultErrorMessage;
+    return { message: defaultErrorMessage };
   }
 
   const responseBody = await errorResponse.json();
+  const code = errorCodeOf(responseBody);
 
   if (errorResponse.status === 422) {
-    return "There was an error with the data submitted. Please check your information and try again or contact your administrator"
+    return {
+      message:
+        'There was an error with the data submitted. Please check your information and try again or contact your administrator',
+      code,
+    };
   }
 
   // The Go api answers with {error: {message, code}}; adopt with {detail: …}.
-  return (
-    responseBody.error?.message ||
-    (typeof responseBody.error === 'string' ? responseBody.error : '') ||
-    responseBody.detail ||
-    defaultErrorMessage
-  );
+  return {
+    message:
+      responseBody.error?.message ||
+      (typeof responseBody.error === 'string' ? responseBody.error : '') ||
+      responseBody.detail ||
+      defaultErrorMessage,
+    code,
+  };
 };
 
 export const fetchCurrentData = ({

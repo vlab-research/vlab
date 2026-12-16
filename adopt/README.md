@@ -732,8 +732,20 @@ RS256 signature and requires `exp`, `iss` (= `AUTH0_DOMAIN`) and `aud`
 When the cache has expired and the refetch fails, the token is rejected:
 PyJWKClient does not fall back to the expired keys.
 
-Every rejection is a plain `401` at the HTTP layer. The specific reason is on
-the `AuthError` only. `server/test_auth.py` runs the real `verify_token`
+Dashboard sessions require a verified email. A post-login Auth0 Action adds
+the `https://vlab.digital/email_verified` claim to the access token, which has
+no email claims of its own. `AUTH0_REQUIRE_EMAIL_VERIFIED`: refuse dashboard
+tokens whose email is not verified. With it set, an Auth0 token whose claim is
+not exactly `true` (false or missing) is answered
+`403 {"detail": "...", "code": "email_unverified"}` (`CodedHTTPException` in
+`server/deps.py`, the body shape the MCP endpoint uses). Unset, such a token is
+let through, and one whose claim is `false` is logged. It is a 403 rather than
+a 401 because clients answer 401 by signing in again, and a new token carries
+the same claim until the email is verified. `vlab_` keys carry no Auth0 claims
+and are unaffected.
+
+Every other rejection is a plain `401` at the HTTP layer. The specific reason
+is on the `AuthError` only. `server/test_auth.py` runs the real `verify_token`
 against a two-key JWKS served on localhost; the other server tests mock
 `verify_token`.
 

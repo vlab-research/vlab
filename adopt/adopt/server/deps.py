@@ -17,6 +17,7 @@ from functools import wraps
 from typing import Annotated
 
 from fastapi import Depends, HTTPException, Request, status
+from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel
 
@@ -28,6 +29,25 @@ class User(BaseModel):
 
 
 security = HTTPBearer()
+
+
+class CodedHTTPException(HTTPException):
+    """An HTTP error whose body carries a machine-readable `code` next to
+    `detail`, the shape the MCP endpoint uses for its refusals."""
+
+    def __init__(self, status_code: int, detail: str, code: str):
+        super().__init__(status_code=status_code, detail=detail)
+        self.code = code
+
+
+async def coded_http_exception_handler(
+    request: Request, exc: CodedHTTPException
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"detail": exc.detail, "code": exc.code},
+        headers=exc.headers,
+    )
 
 
 async def get_current_user(
@@ -50,7 +70,11 @@ async def get_current_user(
 
         return User(user_id=user)
 
-    except AuthError:
+    except AuthError as e:
+        if e.status_code == status.HTTP_403_FORBIDDEN:
+            raise CodedHTTPException(
+                e.status_code, e.error["description"], e.error["code"]
+            )
         raise credentials_exception
 
 

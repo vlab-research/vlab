@@ -53,8 +53,10 @@ from .api_keys import add_scope_enforcement, router as api_keys_router
 # modules (studies, api keys, schemas) can depend on authentication without
 # importing server, which imports them — a cycle.
 from .deps import (
+    CodedHTTPException,
     User,
     async_timeout,
+    coded_http_exception_handler,
     get_current_user,
     require_org_membership,
     security,
@@ -92,6 +94,7 @@ from ..responses import create_time_buckets
 # a test that exercises /mcp has to use the context-manager form.
 # Every route with an org in its path requires the caller to be a member of it.
 app = FastAPI(lifespan=mcp_lifespan, dependencies=[Depends(require_org_membership)])
+app.add_exception_handler(CodedHTTPException, coded_http_exception_handler)
 
 
 origins = ["*"]

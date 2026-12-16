@@ -3,6 +3,8 @@ env:
     value: "https://vlab-pro.us.auth0.com/"
   - name: AUTH0_AUDIENCE
     value: "https://api-pro.vlab/"
+  - name: AUTH0_REQUIRE_EMAIL_VERIFIED
+    value: "false"
 
 
 envSecrets:

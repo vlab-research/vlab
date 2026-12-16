@@ -11,6 +11,12 @@ import AccountsPage from './pages/AccountsPage/AccountsPage';
 import StudyConfPage from './pages/StudyConfPage/StudyConfPage';
 import useAuthenticatedApi from './hooks/useAuthenticatedApi';
 import LoadingPage from './components/LoadingPage';
+import VerifyEmailPage from './pages/VerifyEmailPage/VerifyEmailPage';
+import {
+  hasVerifiedEmail,
+  isEmailUnverified,
+  sessionGate,
+} from './helpers/emailVerification';
 
 import 'notyf/notyf.min.css';
 
@@ -43,10 +49,24 @@ const App = () => (
 );
 
 const Routes = () => {
-  const { isLoading, isAuthenticated } = useAuth0();
-  const creatingUserState = useCreateUserForCurrentAccessToken();
+  const { isLoading, isAuthenticated, user } = useAuth0();
+  const emailVerified = hasVerifiedEmail(user);
+  const creatingUserState = useCreateUserForCurrentAccessToken(emailVerified);
 
-  if (isLoading || (isAuthenticated && creatingUserState.inProgress)) {
+  if (isLoading) {
+    return <LoadingPage />;
+  }
+
+  const gate = sessionGate({
+    isAuthenticated,
+    emailVerified,
+    createUserError: creatingUserState.error,
+  });
+  if (gate === 'verify-email') {
+    return <VerifyEmailPage onVerified={creatingUserState.retry} />;
+  }
+
+  if (isAuthenticated && creatingUserState.inProgress) {
     return <LoadingPage />;
   }
 
@@ -105,13 +125,15 @@ const AuthenticatedRoute = ({
   );
 };
 
-const useCreateUserForCurrentAccessToken = () => {
+const useCreateUserForCurrentAccessToken = (emailVerified: boolean) => {
   const { isAuthenticated } = useAuth0();
   const { createUser } = useAuthenticatedApi();
   const query = useQuery('create-user-for-current-access-token', createUser, {
     staleTime: Infinity,
     refetchOnWindowFocus: false,
-    enabled: isAuthenticated,
+    enabled: isAuthenticated && emailVerified,
+    retry: (failures, error) =>
+      !areTestsRunning && !isEmailUnverified(error) && failures < 3,
   });
 
   useEffect(() => {
@@ -130,6 +152,10 @@ const useCreateUserForCurrentAccessToken = () => {
   return {
     inProgress,
     failed: query.isError,
+    error: query.error,
+    retry: () => {
+      query.refetch();
+    },
   };
 };
 

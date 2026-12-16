@@ -1,5 +1,19 @@
 # VLAB Dashboard API
 
+## Authentication
+
+Routes that need a user take an Auth0 RS256 access token
+(`internal/server/middleware/auth`), verified against `AUTH0_DOMAIN`'s JWKS
+with audience `AUTH0_AUDIENCE`. The user is the token's `sub`.
+
+Dashboard sessions require a verified email. `AUTH0_REQUIRE_EMAIL_VERIFIED`:
+refuse dashboard tokens whose email is not verified, read from the
+`https://vlab.digital/email_verified` claim a post-login Auth0 Action adds.
+With it set, a token whose claim is not `true` is answered
+`403 {"error": {"message": "...", "code": "email_unverified"}}`; unset, it is
+let through and a `false` claim is logged. adopt applies the same rule (see
+`adopt/README.md`).
+
 ## Development
 
 This application is written in go, and makes use of docker for local
