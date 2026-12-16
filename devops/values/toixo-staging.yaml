@@ -5,6 +5,8 @@ env:
     value: "https://vlab-dev.us.auth0.com/"
   - name: AUTH0_AUDIENCE
     value: "https://api-dev.vlab/"
+  - name: AUTH0_REQUIRE_EMAIL_VERIFIED
+    value: "false"
 
 # get secret names in vprod
 envSecrets:

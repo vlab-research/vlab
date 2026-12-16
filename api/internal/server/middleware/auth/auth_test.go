@@ -33,7 +33,7 @@ func TestEnsureValidTokenMiddleware(t *testing.T) {
 		resp := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(resp)
 		c.Request = req
-		EnsureValidTokenMiddleware(testServer.URL, audience)(c)
+		EnsureValidTokenMiddleware(testServer.URL, audience, false)(c)
 		assert.Equal(t, resp.Code, 401)
 	})
 	t.Run("valid token", func(t *testing.T) {
@@ -49,10 +49,69 @@ func TestEnsureValidTokenMiddleware(t *testing.T) {
 		resp := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(resp)
 		c.Request = req
-		EnsureValidTokenMiddleware(testServer.URL, audience)(c)
+		EnsureValidTokenMiddleware(testServer.URL, audience, false)(c)
 		assert.Equal(t, resp.Code, 200)
 	})
 
+	run := func(required bool, extra ...map[string]interface{}) *httptest.ResponseRecorder {
+		token := BuildJWTForTesting(t, jwk, testServer.URL, "subject", []string{audience}, extra...)
+		req, _ := http.NewRequest(http.MethodGet, "", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(resp)
+		c.Request = req
+		EnsureValidTokenMiddleware(testServer.URL, audience, required)(c)
+		return resp
+	}
+	verified := map[string]interface{}{EmailVerifiedClaim: true}
+	unverified := map[string]interface{}{EmailVerifiedClaim: false}
+
+	t.Run("verified email passes when required", func(t *testing.T) {
+		assert.Equal(t, run(true, verified).Code, 200)
+	})
+	t.Run("unverified email is a 403 with its code when required", func(t *testing.T) {
+		resp := run(true, unverified)
+		assert.Equal(t, resp.Code, 403)
+		var body struct {
+			Error struct {
+				Message string `json:"message"`
+				Code    string `json:"code"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(resp.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		assert.Equal(t, body.Error.Code, "email_unverified")
+	})
+	t.Run("missing claim is a 403 when required", func(t *testing.T) {
+		assert.Equal(t, run(true).Code, 403)
+	})
+	t.Run("a non-boolean claim is an invalid token", func(t *testing.T) {
+		assert.Equal(t, run(true, map[string]interface{}{EmailVerifiedClaim: "true"}).Code, 401)
+	})
+	t.Run("nothing is refused when not required", func(t *testing.T) {
+		assert.Equal(t, run(false, unverified).Code, 200)
+		assert.Equal(t, run(false).Code, 200)
+	})
+}
+
+func TestEmailVerification(t *testing.T) {
+	yes, no := true, false
+	cases := []struct {
+		claims   *DashboardClaims
+		required bool
+		want     string
+	}{
+		{&DashboardClaims{EmailVerified: &yes}, true, "ok"},
+		{&DashboardClaims{EmailVerified: &no}, true, "refuse"},
+		{&DashboardClaims{}, true, "refuse"},
+		{nil, true, "refuse"},
+		{&DashboardClaims{EmailVerified: &no}, false, "observe"},
+		{&DashboardClaims{}, false, "ok"},
+	}
+	for _, tc := range cases {
+		assert.Equal(t, EmailVerification(tc.claims, tc.required), tc.want)
+	}
 }
 
 // GenerateJWK generates a JWK for testing purposes
@@ -116,6 +175,7 @@ func BuildJWTForTesting(
 	jwk *jose.JSONWebKey,
 	issuer, subject string,
 	audience []string,
+	extra ...map[string]interface{},
 ) string {
 	t.Helper()
 
@@ -135,7 +195,11 @@ func BuildJWTForTesting(
 		Subject:  subject,
 	}
 
-	token, err := jwt.Signed(signer).Claims(claims).CompactSerialize()
+	builder := jwt.Signed(signer).Claims(claims)
+	for _, e := range extra {
+		builder = builder.Claims(e)
+	}
+	token, err := builder.CompactSerialize()
 	if err != nil {
 		t.Fatalf("could not build token: %s", err.Error())
 	}

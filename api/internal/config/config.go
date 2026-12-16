@@ -12,6 +12,8 @@ type Config struct {
 	Auth0 struct {
 		Domain   string `envconfig:"AUTH0_DOMAIN"`
 		Audience string `envconfig:"AUTH0_AUDIENCE"`
+		// Refuse dashboard tokens whose email is not verified.
+		RequireEmailVerified bool `envconfig:"AUTH0_REQUIRE_EMAIL_VERIFIED"`
 	}
 	Facebook struct {
 		ClientID     string `envconfig:"FACEBOOK_CLIENT_ID"`

@@ -44,6 +44,7 @@ func New(cfg *config.Config) Server {
 		AuthMiddleware: auth.EnsureValidTokenMiddleware(
 			cfg.Auth0.Domain,
 			cfg.Auth0.Audience,
+			cfg.Auth0.RequireEmailVerified,
 		),
 	}
 	srv.GetRouter()

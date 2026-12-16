@@ -11,20 +11,27 @@ import socket
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Dict
+from typing import Annotated, Any, Dict
 from unittest.mock import patch
 
 import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
+from fastapi import Depends, FastAPI
 from fastapi.security import HTTPAuthorizationCredentials
+from fastapi.testclient import TestClient
 
 os.environ.setdefault("AUTH0_DOMAIN", "https://tenant.example/")
 os.environ.setdefault("AUTH0_AUDIENCE", "https://api.example/")
 
 from . import auth  # noqa: E402
 from .auth import AuthError, DifferentAuthError, verify_token  # noqa: E402
-from .deps import get_current_user  # noqa: E402
+from .deps import (  # noqa: E402
+    CodedHTTPException,
+    User,
+    coded_http_exception_handler,
+    get_current_user,
+)
 
 KEYS = {
     kid: rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -180,3 +187,97 @@ def test_get_current_user_verifies_off_the_event_loop_thread():
         user = asyncio.run(call())
     assert user.user_id == "auth0|someone"
     assert seen["thread"] != seen["loop_thread"]
+
+
+# --------------------------------------------------------------------------
+# Dashboard sessions require a verified email
+# --------------------------------------------------------------------------
+
+VERIFIED = auth.EMAIL_VERIFIED_CLAIM
+
+
+@pytest.mark.parametrize(
+    "claims, required, decision",
+    [
+        ({VERIFIED: True}, True, "ok"),
+        ({VERIFIED: True}, False, "ok"),
+        ({VERIFIED: False}, True, "refuse"),
+        ({}, True, "refuse"),
+        ({VERIFIED: "true"}, True, "refuse"),
+        ({VERIFIED: False}, False, "observe"),
+        ({}, False, "ok"),
+    ],
+)
+def test_email_verification_decision(claims, required, decision):
+    assert (
+        auth.email_verification({"sub": "auth0|someone", **claims}, required)
+        == decision
+    )
+
+
+def test_an_unverified_email_is_a_403_with_its_code():
+    for claims in ({VERIFIED: False}, {}):
+        with pytest.raises(AuthError) as e:
+            auth.check_email_verified({"sub": "auth0|someone", **claims}, required=True)
+        assert e.value.status_code == 403
+        assert e.value.error["code"] == "email_unverified"
+
+
+def test_observe_mode_lets_the_request_through_and_logs(caplog):
+    claims = {"sub": "auth0|someone", VERIFIED: False}
+    assert auth.check_email_verified(claims, required=False) == claims
+    assert "auth0|someone" in caplog.text
+
+
+@pytest.fixture
+def enforcing(client, monkeypatch):
+    monkeypatch.setattr(auth, "REQUIRE_EMAIL_VERIFIED", True)
+    monkeypatch.setattr(auth, "_jwks_client", lambda: client)
+
+
+def test_verify_tokens_passes_a_verified_auth0_token(enforcing):
+    assert auth.verify_tokens(_token(**{VERIFIED: True}))["sub"] == "auth0|someone"
+
+
+def test_verify_tokens_refuses_an_unverified_auth0_token(enforcing):
+    for overrides in ({VERIFIED: False}, {}):
+        with pytest.raises(AuthError) as e:
+            auth.verify_tokens(_token(**overrides))
+        assert e.value.status_code == 403
+
+
+def _app() -> FastAPI:
+    app = FastAPI()
+    app.add_exception_handler(CodedHTTPException, coded_http_exception_handler)
+
+    @app.get("/me")
+    def me(user: Annotated[User, Depends(get_current_user)]):
+        return {"user_id": user.user_id}
+
+    return app
+
+
+def test_the_api_answers_an_unverified_email_with_403_and_a_code(enforcing):
+    response = TestClient(_app()).get(
+        "/me", headers={"Authorization": f"Bearer {_token(**{VERIFIED: False})}"}
+    )
+    assert response.status_code == 403
+    assert response.json() == {
+        "detail": auth.EMAIL_UNVERIFIED_MESSAGE,
+        "code": "email_unverified",
+    }
+
+
+def test_the_api_lets_a_verified_email_through(enforcing):
+    response = TestClient(_app()).get(
+        "/me", headers={"Authorization": f"Bearer {_token(**{VERIFIED: True})}"}
+    )
+    assert response.status_code == 200
+    assert response.json() == {"user_id": "auth0|someone"}
+
+
+def test_the_api_still_answers_a_bad_token_with_401(enforcing):
+    response = TestClient(_app()).get(
+        "/me", headers={"Authorization": f"Bearer {_token(aud='https://x.example/')}"}
+    )
+    assert response.status_code == 401

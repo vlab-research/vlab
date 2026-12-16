@@ -42,8 +42,14 @@ os.environ["AUTH0_DOMAIN"] = "_"
 os.environ["AUTH0_AUDIENCE"] = "_"
 
 from . import api_keys as ak  # noqa: E402
+from . import auth  # noqa: E402
 from .auth import DifferentAuthError  # noqa: E402
-from .deps import User, get_current_user  # noqa: E402
+from .deps import (  # noqa: E402
+    CodedHTTPException,
+    User,
+    coded_http_exception_handler,
+    get_current_user,
+)
 
 user_id = "test|api-keys"
 other_user_id = "test|api-keys-other"
@@ -65,6 +71,7 @@ AUTH0_TOKEN = "verysecret"
 
 def _make_app() -> FastAPI:
     app = FastAPI()
+    app.add_exception_handler(CodedHTTPException, coded_http_exception_handler)
     # Added first so it is the INNERMOST middleware, which is where it belongs
     # in server.py too (inside CORS, so a 403 still gets CORS headers).
     ak.add_scope_enforcement(app)
@@ -1171,3 +1178,30 @@ def test_auth0_sessions_are_never_scope_restricted(verify_mock):
 
 def test_health_is_reachable_without_a_token():
     assert client.get("/health").status_code == 200
+
+
+@patch("adopt.server.auth.verify_token")
+def test_an_unverified_dashboard_session_cannot_mint_a_key(verify_mock, monkeypatch):
+    monkeypatch.setattr(auth, "REQUIRE_EMAIL_VERIFIED", True)
+    verify_mock.return_value = {"sub": user_id, auth.EMAIL_VERIFIED_CLAIM: False}
+    response = client.post(
+        "/users/api-keys",
+        headers=_headers(AUTH0_TOKEN),
+        json={"name": "unverified", "scopes": ["*"]},
+    )
+    assert response.status_code == 403
+    assert response.json()["code"] == "email_unverified"
+
+
+@patch("adopt.server.auth.verify_token")
+def test_api_keys_need_no_email_claim(verify_mock, monkeypatch):
+    """A key carries no Auth0 claims; the session that minted it was checked."""
+    monkeypatch.setattr(auth, "REQUIRE_EMAIL_VERIFIED", True)
+    verify_mock.return_value = {"sub": user_id, auth.EMAIL_VERIFIED_CLAIM: True}
+    verify_mock.side_effect = None
+    body = {"name": "verified", "scopes": ["*"]}
+    minted = client.post("/users/api-keys", headers=_headers(AUTH0_TOKEN), json=body)
+    assert minted.status_code == 201, minted.text
+    token = minted.json()["data"]["token"]
+
+    assert client.get("/orgs", headers=_headers(token)).status_code == 200

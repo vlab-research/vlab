@@ -87,6 +87,9 @@ Authorization: Bearer <Auth0 access token, or an API key scoped auth:write>
                 "expires_at": "2027-12-06T…+00:00" } }
 ```
 
+Minting from a dashboard session needs an account with a verified email
+address.
+
 `scopes` is **required** — absent never means unrestricted, and full access
 is an explicit `["*"]` that the dashboard badges as such. There is no
 `expires_in_days`: every key works for a fixed 365 days, and a key that

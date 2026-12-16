@@ -20,6 +20,16 @@ ALGORITHMS = ["RS256"]
 # neither a `vlab_` key nor an Auth0 RS256 token is a 401.
 VLAB_TOKEN_PREFIX = "vlab_"
 
+# Dashboard sessions require a verified email. Auth0 access tokens carry no
+# email claims of their own; a post-login Action adds this one.
+EMAIL_VERIFIED_CLAIM = "https://vlab.digital/email_verified"
+REQUIRE_EMAIL_VERIFIED = env.bool("AUTH0_REQUIRE_EMAIL_VERIFIED", False)
+EMAIL_UNVERIFIED = "email_unverified"
+EMAIL_UNVERIFIED_MESSAGE = (
+    "Verify your email address to use Virtual Lab: open the link in the "
+    "verification email we sent you, then sign in again."
+)
+
 
 class AuthError(Exception):
     def __init__(self, error, status_code):
@@ -91,6 +101,35 @@ def verify_token(
         raise _auth_error("invalid_header", "Unable to parse authentication token.")
 
 
+def email_verification(claims: Dict[str, Any], required: bool) -> str:
+    """Return "ok", "refuse", or "observe" (would refuse; enforcement is off)."""
+    if claims.get(EMAIL_VERIFIED_CLAIM) is True:
+        return "ok"
+    if required:
+        return "refuse"
+    return "observe" if EMAIL_VERIFIED_CLAIM in claims else "ok"
+
+
+def check_email_verified(
+    claims: Dict[str, Any], required: Optional[bool] = None
+) -> Dict[str, Any]:
+    """Return the claims of an Auth0 token, or raise a 403 `AuthError`.
+
+    A 403 rather than a 401: clients answer 401 by signing in again, and a new
+    token carries the same claim until the email is verified.
+    """
+    decision = email_verification(
+        claims, REQUIRE_EMAIL_VERIFIED if required is None else required
+    )
+    if decision == "refuse":
+        raise AuthError(
+            {"code": EMAIL_UNVERIFIED, "description": EMAIL_UNVERIFIED_MESSAGE}, 403
+        )
+    if decision == "observe":
+        logging.warning("Auth0 token for %s has an unverified email", claims.get("sub"))
+    return claims
+
+
 def verify_tokens(token: str) -> Dict[str, Any]:
     if token.startswith(VLAB_TOKEN_PREFIX):
         # Lazy import: api_keys imports this module for AuthError, so a
@@ -102,7 +141,7 @@ def verify_tokens(token: str) -> Dict[str, Any]:
         return verify_api_key(token)
 
     try:
-        return verify_token(token)
+        return check_email_verified(verify_token(token))
     except DifferentAuthError as error:
         # A JWT that is not an Auth0 token. Nothing verifies it: a researcher
         # key is `vlab_`-prefixed and opaque, and JWTs signed with the old
