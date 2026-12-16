@@ -30,10 +30,10 @@ from test.dbfix import cnf as db_conf
 from typing import Annotated
 from unittest.mock import patch
 
+import jwt
 import pytest
 from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
-from jose import jwt
 
 from ..db import execute
 
@@ -815,7 +815,7 @@ def test_a_jwt_shaped_bearer_is_dead(verify_mock):
             "sub": user_id,
             "type": "api_key",
         },
-        "api-key-secret",
+        "api-key-secret-at-least-32-bytes-long",
         algorithm="HS256",
     )
 
@@ -823,7 +823,9 @@ def test_a_jwt_shaped_bearer_is_dead(verify_mock):
     assert res.status_code == 401
 
     # And a JWT signed with any other secret is equally dead.
-    stranger = jwt.encode({"sub": user_id}, "something-else", algorithm="HS256")
+    stranger = jwt.encode(
+        {"sub": user_id}, "some-other-secret-at-least-32-bytes", algorithm="HS256"
+    )
     assert client.get(CONFS, headers=_headers(stranger)).status_code == 401
 
 

@@ -1,10 +1,9 @@
 import logging
-from typing import Any, Dict
+from functools import cache
+from typing import Any, Dict, Optional
 
-import requests
+import jwt
 from environs import Env
-from jose import jwt
-from jose.exceptions import ExpiredSignatureError, JWTClaimsError, JWTError
 
 env = Env()
 
@@ -34,69 +33,62 @@ class DifferentAuthError(BaseException):
     caught only to be turned into a 401."""
 
 
-def verify_token(token: str) -> Dict[str, Any]:
-    res = requests.get(AUTH0_DOMAIN + ".well-known/jwks.json")
-    jwks = res.json()
+def _auth_error(code: str, description: str) -> AuthError:
+    return AuthError({"code": code, "description": description}, 401)
+
+
+@cache
+def _jwks_client() -> jwt.PyJWKClient:
+    # Built on first use rather than at import: PyJWKClient rejects a non-http(s)
+    # URL in its constructor, and tests import this module with placeholder
+    # AUTH0_DOMAIN values. `lifespan` is how long the key set is cached; an
+    # unknown `kid` forces an early refetch, rate-limited by the default cooldown.
+    return jwt.PyJWKClient(
+        AUTH0_DOMAIN + ".well-known/jwks.json", lifespan=600, timeout=5
+    )
+
+
+def verify_token(
+    token: str, jwks_client: Optional[jwt.PyJWKClient] = None
+) -> Dict[str, Any]:
+    """Verify an Auth0 RS256 access token and return its claims.
+
+    Blocking: it may fetch the JWKS. Call it from a thread in async code.
+    """
     try:
-        unverified_header = jwt.get_unverified_header(token)
-    except JWTError:
-        raise AuthError(
-            {
-                "code": "invalid_header",
-                "description": "Unable to parse authentication" " token.",
-            },
-            401,
+        kid = jwt.get_unverified_header(token).get("kid")
+    except jwt.InvalidTokenError:
+        raise _auth_error("invalid_header", "Unable to parse authentication token.")
+    if kid is None:
+        raise DifferentAuthError("Not client token")
+
+    try:
+        key = (jwks_client or _jwks_client()).get_signing_key(kid)
+    except jwt.PyJWKClientConnectionError as e:
+        logging.error("Fetching the Auth0 JWKS failed: %s", e)
+        raise _auth_error("invalid_header", "Unable to fetch the signing keys.")
+    except (jwt.PyJWKClientError, jwt.PyJWKSetError):
+        raise _auth_error("invalid_header", "Unable to find appropriate key")
+
+    try:
+        return jwt.decode(
+            token,
+            key,
+            algorithms=ALGORITHMS,
+            audience=AUTH0_AUDIENCE,
+            issuer=AUTH0_DOMAIN,
+            options={"require": ["exp", "iss", "aud"]},
         )
-
-    rsa_key = {}
-    for key in jwks["keys"]:
-        if "kid" not in unverified_header:
-            raise DifferentAuthError("Not client token")
-
-        if key["kid"] == unverified_header["kid"]:
-            rsa_key = {
-                "kty": key["kty"],
-                "kid": key["kid"],
-                "use": key["use"],
-                "n": key["n"],
-                "e": key["e"],
-            }
-        if rsa_key:
-            try:
-                payload = jwt.decode(
-                    token,
-                    rsa_key,
-                    algorithms=ALGORITHMS,
-                    audience=AUTH0_AUDIENCE,
-                    issuer=AUTH0_DOMAIN,
-                )
-            except ExpiredSignatureError:
-                raise AuthError(
-                    {"code": "token_expired", "description": "token is expired"}, 401
-                )
-            except JWTClaimsError:
-                raise AuthError(
-                    {
-                        "code": "invalid_claims",
-                        "description": "incorrect claims,"
-                        "please check the audience and issuer",
-                    },
-                    401,
-                )
-            except Exception:
-                raise AuthError(
-                    {
-                        "code": "invalid_header",
-                        "description": "Unable to parse authentication" " token.",
-                    },
-                    401,
-                )
-
-            return payload
-        raise AuthError(
-            {"code": "invalid_header", "description": "Unable to find appropriate key"},
-            401,
-        )
+    except jwt.ExpiredSignatureError:
+        raise _auth_error("token_expired", "token is expired")
+    except jwt.InvalidAudienceError:
+        raise _auth_error("invalid_claims", "incorrect audience")
+    except jwt.InvalidIssuerError:
+        raise _auth_error("invalid_claims", "incorrect issuer")
+    except jwt.MissingRequiredClaimError as e:
+        raise _auth_error("invalid_claims", f"missing required claim: {e.claim}")
+    except jwt.PyJWTError:
+        raise _auth_error("invalid_header", "Unable to parse authentication token.")
 
 
 def verify_tokens(token: str) -> Dict[str, Any]:
