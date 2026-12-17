@@ -16,8 +16,22 @@ export interface CreateStudyApiResponse extends ApiResponse<StudyResource> {}
 export interface CreateStudyConfApiResponse
   extends ApiResponse<StudyConfData> {}
 
-export interface OptimizeStudyApiResponse
-  extends ApiResponse<OptimizeInstruction[]> {}
+export type OptimizeRunStatus = 'Requested' | 'Processing' | 'Finished' | 'Failed';
+
+// One queued plan of a study (adopt/adopt/server/optimize_runs.py).
+export interface OptimizeRun {
+  id: string;
+  status: OptimizeRunStatus;
+  attempts: number;
+  created_at: string;
+  claimed_at: string | null;
+  finished_at: string | null;
+  age_seconds: number;
+  instructions: OptimizeInstruction[] | null;
+  error: { status: number; detail: string } | null;
+}
+
+export interface OptimizeRunApiResponse extends ApiResponse<OptimizeRun | null> {}
 
 export interface RunInstructionApiResponse
   extends ApiResponse<RunInstructionResult> {}

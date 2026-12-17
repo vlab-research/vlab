@@ -11,7 +11,7 @@ import {
   StudiesApiResponse,
   StudyApiResponse,
   StudyConfApiResponse,
-  OptimizeStudyApiResponse,
+  OptimizeRunApiResponse,
   RunInstructionApiResponse,
   StudyConfData,
   SingleStudyConf,
@@ -353,19 +353,53 @@ const revokeApiKey = ({ id, accessToken }: { id: string; accessToken: string }) 
   });
 
 
-const optimizeStudy = ({
+// Optimize is a queued run the page polls (planning/optimize-runs.md): starting
+// one answers at once with the run, which is the study's active run if it
+// already has one.
+const startOptimizeRun = ({
   studySlug,
   accessToken,
 }: {
   studySlug: string;
   accessToken: string;
 }) =>
+  apiRequest<OptimizeRunApiResponse>(`/${orgPrefix()}/optimize/${studySlug}/runs`, {
+    accessToken,
+    method: 'POST',
+    defaultErrorMessage: 'Could not start Optimize.',
+    baseURL: process.env.REACT_APP_CONF_SERVER_URL,
+  });
 
-  apiRequest<OptimizeStudyApiResponse>(
-    `/${orgPrefix()}/optimize/${studySlug}`,
+const fetchOptimizeRun = ({
+  studySlug,
+  runId,
+  accessToken,
+}: {
+  studySlug: string;
+  runId: string;
+  accessToken: string;
+}) =>
+  apiRequest<OptimizeRunApiResponse>(
+    `/${orgPrefix()}/optimize/${studySlug}/runs/${runId}`,
     {
       accessToken,
-      method: 'GET',
+      defaultErrorMessage: 'Could not check on the Optimize run.',
+      baseURL: process.env.REACT_APP_CONF_SERVER_URL,
+    }
+  );
+
+const fetchLatestOptimizeRun = ({
+  studySlug,
+  accessToken,
+}: {
+  studySlug: string;
+  accessToken: string;
+}) =>
+  apiRequest<OptimizeRunApiResponse>(
+    `/${orgPrefix()}/optimize/${studySlug}/runs/latest`,
+    {
+      accessToken,
+      defaultErrorMessage: 'Could not load the last Optimize run.',
       baseURL: process.env.REACT_APP_CONF_SERVER_URL,
     }
   );
@@ -627,7 +661,9 @@ export const authenticatedApiCalls = {
   fetchApiKeys,
   rotateApiKey,
   revokeApiKey,
-  optimizeStudy,
+  startOptimizeRun,
+  fetchOptimizeRun,
+  fetchLatestOptimizeRun,
   runInstruction,
   fetchStudies,
   fetchStudy,
