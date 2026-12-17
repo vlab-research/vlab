@@ -97,8 +97,7 @@ metadata:
   labels:
     app.kubernetes.io/service: {{ .name }}
     {{ include "vlab.labels" $ | nindent 4 }}
-  {{- /* A service's own ingress.annotations win over the shared ones. */}}
-  {{- with merge (dict) (.ingress.annotations | default dict) ($.Values.ingress.annotations | default dict) }}
+  {{- with $.Values.ingress.annotations }}
   annotations:
     {{- toYaml . | nindent 4 }}
   {{- end }}

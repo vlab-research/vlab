@@ -73,11 +73,6 @@ services:
     resources: {}
     ingress:
       host: vlab-study-conf-api.toixo.vlab.digital
-      # Optimize (GET /{org}/optimize/{slug}) answers in minutes, not seconds.
-      # Above adopt's own 300s async_timeout, so its 504 and message reach the
-      # browser instead of nginx's 60s default cutting the request first.
-      annotations:
-        nginx.ingress.kubernetes.io/proxy-read-timeout: "330"
     containerPort: 8000
     args:
       - uvicorn

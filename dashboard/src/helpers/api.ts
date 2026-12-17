@@ -353,17 +353,6 @@ const revokeApiKey = ({ id, accessToken }: { id: string; accessToken: string }) 
   });
 
 
-// An optimize run reads the study's whole Meta state and rebuilds its reports,
-// which takes minutes. adopt gives up at 300s (async_timeout) and the conf
-// ingress at 330s (devops/values), so waiting past 300s lets adopt's own 504
-// arrive instead of the browser aborting first.
-export const OPTIMIZE_TIMEOUT_MS = 320_000;
-
-export const OPTIMIZE_TIMEOUT_MESSAGE =
-  'Optimize did not answer within 5 minutes. The run may still be completing ' +
-  'on the server. Nothing has been changed on Meta: wait a few minutes and ' +
-  'click Optimize again.';
-
 const optimizeStudy = ({
   studySlug,
   accessToken,
@@ -378,9 +367,6 @@ const optimizeStudy = ({
       accessToken,
       method: 'GET',
       baseURL: process.env.REACT_APP_CONF_SERVER_URL,
-      timeout: OPTIMIZE_TIMEOUT_MS,
-      timeoutErrorMessage: OPTIMIZE_TIMEOUT_MESSAGE,
-      defaultErrorMessage: 'Optimize failed.',
     }
   );
 
@@ -416,8 +402,6 @@ const apiRequest = async <ApiResponse>(
     queryParams,
     expectedStatusCodes,
     baseURL,
-    timeout = 30000,
-    timeoutErrorMessage,
   }: {
     defaultErrorMessage?: string;
     method?: 'GET' | 'POST' | 'DELETE';
@@ -426,10 +410,6 @@ const apiRequest = async <ApiResponse>(
     queryParams?: any;
     expectedStatusCodes?: number[];
     baseURL?: string;
-    timeout?: number;
-    // Shown when the browser or a gateway (504) gives up waiting, neither of
-    // which says whether the server-side work finished.
-    timeoutErrorMessage?: string;
   }
 ) => {
   const requestBody = body ? JSON.stringify(body) : undefined;
@@ -445,7 +425,7 @@ const apiRequest = async <ApiResponse>(
   }
   try {
     const response = await fetchWithTimeout(path, {
-      timeout,
+      timeout: 30000, // 30 seconds
       headers: requestHeaders,
       baseURL,
       method,
@@ -455,10 +435,6 @@ const apiRequest = async <ApiResponse>(
     const isExpectedResponse = expectedStatusCodes
       ? expectedStatusCodes.includes(response.status)
       : response.ok;
-
-    if (response.status === 504 && timeoutErrorMessage) {
-      throw new Error(timeoutErrorMessage);
-    }
 
     if (!isExpectedResponse) {
       throw new Error(await getErrorMessageFor(response, defaultErrorMessage));
@@ -472,7 +448,7 @@ const apiRequest = async <ApiResponse>(
     return response.json() as Promise<ApiResponse>;
   } catch (err: any) {
     if (err.name === 'AbortError') {
-      throw new Error(timeoutErrorMessage ?? defaultErrorMessage);
+      throw new Error(defaultErrorMessage);
     }
 
     throw err;
