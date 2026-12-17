@@ -119,14 +119,19 @@ API pods stay request-only. This is also what exports do.
 
 `useOptimizeRun` (react-query):
 
-- On mount, `GET …/runs/latest`. An active run is resumed; a `Finished` run
-  from the last 15 minutes is shown with its time; anything older is ignored.
-- Optimize → `POST …/runs`, then poll `GET …/runs/{id}` with backoff: 2s,
-  growing ×1.5 to a 10s cap, until `Finished` or `Failed`.
-- While active: "Queued…" or "Optimizing… (1m 20s)", the button disabled.
+- On mount, `GET …/runs/latest`. An active run is resumed; any other run
+  created in the last 30 minutes is shown (its plan with the time it was
+  planned, or its error); anything older is ignored, so nobody applies a
+  stale plan.
+- Optimize → `POST …/runs`, then poll `GET …/runs/{id}` with backoff by the
+  run's age (2s under 20s, 3s under a minute, 5s under three, then 10s)
+  until `Finished` or `Failed`.
+- While active: "Queued…" or "Optimizing… Running for 1m 20s", the button
+  disabled.
 - `Finished`: the instructions, applied as before (`POST …/instruction`).
-- `Failed`: the run's own error inline. If polling itself fails, say the run
-  may still be going and that reloading will pick it up.
+- `Failed`: the run's own error inline. If polling itself fails, the page
+  says the run may still be going and enables Optimize again: starting a run
+  while one is active returns that run, so it doubles as "check again".
 
 ## Deploy order
 
