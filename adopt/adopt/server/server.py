@@ -14,7 +14,7 @@ import time
 from ..responses import get_inference_data
 
 from ..campaign_queries import get_ad_attributions, get_user_info
-from ..facebook.api import fail_fast, is_rate_limit
+from ..facebook.api import fail_fast
 from ..facebook.update import GraphUpdater
 from ..malaria import (
     Instruction,
@@ -61,6 +61,11 @@ from .deps import (
 )
 from .mcp_server import lifespan as mcp_lifespan, mount as mount_mcp
 from .meta import router as meta_router
+from .optimize_runs import (
+    OptimizeInstruction,
+    facebook_http_error,
+    router as optimize_runs_router,
+)
 from .strata_progress import router as strata_progress_router
 from .studies import router as studies_router
 from .validate import router as validate_router
@@ -124,6 +129,7 @@ app.include_router(api_keys_router)
 # because include_router calls happen here; its paths (/{org_id}/meta/...)
 # cannot collide with /{org_id}/studies/... .
 app.include_router(meta_router)
+app.include_router(optimize_runs_router)
 
 # Whole-study validation. Its own module for the same reason studies.py is:
 # all the logic is in `adopt.authoring.validate`, and the route is a wrapper
@@ -145,13 +151,6 @@ app.include_router(strata_progress_router)
 # path-based middleware can say nothing useful about it and
 # `mcp_tools.TOOL_SCOPES` is the real check. See `mcp_server.py`.
 mount_mcp(app)
-
-
-class OptimizeInstruction(BaseModel):
-    node: str
-    action: str
-    params: dict[str, Any]
-    id: Optional[str] = None
 
 
 class OptimizeReport(BaseModel):
@@ -459,27 +458,6 @@ def run_single_instruction(
             )
 
     return OptimizeReport(**report)
-
-
-def facebook_http_error(e: FacebookRequestError) -> HTTPException:
-    """The HTTP shape of a Graph error raised under `fail_fast`.
-
-    A rate limit (code 17) is a 429 carrying Meta's own "wait a bit" text, so
-    the dashboard shows the researcher something they can act on instead of
-    "something went wrong". Every other Graph error stays a 500 with the
-    message, as before.
-    """
-    if is_rate_limit(e):
-        body = e.body() if isinstance(e.body(), dict) else {}
-        user_msg = body.get("error", {}).get("error_user_msg") or e.api_error_message()
-        return HTTPException(
-            status_code=429,
-            detail=(
-                "Facebook is rate limiting this ad account, so nothing was "
-                f"changed. {user_msg} (Graph error 17)"
-            ),
-        )
-    return HTTPException(status_code=500, detail=f"{e}")
 
 
 @app.get("/{org_id}/optimize/{slug}")

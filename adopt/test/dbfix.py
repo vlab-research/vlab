@@ -24,6 +24,7 @@ def _reset_db():
                 # is not cascade-deleted with the rest and has to be listed.
                 "ad_attributions",
                 "adopt_reports",  # depends on studies
+                "optimize_runs",  # depends on studies
                 "study_run_events",  # depends on studies
                 "inference_data",  # depends on studies
                 "inference_data_events",  # depends on studies
