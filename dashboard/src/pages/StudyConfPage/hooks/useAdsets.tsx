@@ -1,14 +1,20 @@
 import { useInfiniteQuery } from 'react-query';
-import { fetchAdsets } from '../../../helpers/api';
+import useAuthenticatedApi from '../../../hooks/useAuthenticatedApi';
 
 const limit = 100;
 
+export const adsetsQueryKey = (
+  campaign: string | undefined,
+  credentialsKey: string | undefined
+) => `adsets${campaign}${credentialsKey}`;
+
 const useAdsets = (
   campaign: string | undefined,
-  accessToken: string,
+  credentialsKey: string | undefined,
 ) => {
 
-  const queryKey = `adsets${campaign}${accessToken}`;
+  const { fetchAdsets } = useAuthenticatedApi();
+  const queryKey = adsetsQueryKey(campaign, credentialsKey);
 
   const defaultErrorMessage =
     'Something went wrong while fetching the adsets for this campaign';
@@ -22,7 +28,7 @@ const useAdsets = (
         limit,
         campaign: definiteCampaign,
         cursor,
-        accessToken,
+        credentialsKey,
         defaultErrorMessage,
       }),
     {

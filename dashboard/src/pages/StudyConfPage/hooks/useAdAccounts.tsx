@@ -1,12 +1,13 @@
 import { useInfiniteQuery } from 'react-query';
-import { fetchAdAccounts } from '../../../helpers/api';
+import useAuthenticatedApi from '../../../hooks/useAuthenticatedApi';
 
 const limit = 100;
 const defaultErrorMessage =
   'Something went wrong while fetching your ad accounts.';
 
-const useAdAccounts = (accessToken: string) => {
-  const queryKey = `adAccounts${accessToken}`;
+const useAdAccounts = (credentialsKey: string | undefined) => {
+  const { fetchAdAccounts } = useAuthenticatedApi();
+  const queryKey = `adAccounts${credentialsKey}`;
 
   const query = useInfiniteQuery(
     queryKey,
@@ -14,7 +15,7 @@ const useAdAccounts = (accessToken: string) => {
       fetchAdAccounts({
         limit,
         cursor,
-        accessToken,
+        credentialsKey,
         defaultErrorMessage,
       }),
     {

@@ -76,10 +76,9 @@ const Creatives: React.FC<Props> = ({
     'creatives'
   );
 
-  const credentials: any = facebookAccount.connectedAccount?.credentials;
-  const accessToken = credentials?.access_token;
+  const credentialsKey = facebookAccount?.name;
 
-  const { ads, query: adsQuery } = useAds(templateCampaign!, accessToken);
+  const { ads, query: adsQuery } = useAds(templateCampaign!, credentialsKey);
 
   if (adsQuery.isLoading) {
     return (

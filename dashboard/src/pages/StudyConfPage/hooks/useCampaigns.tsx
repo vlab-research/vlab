@@ -1,12 +1,13 @@
 import { useInfiniteQuery } from 'react-query';
-import { fetchCampaigns } from '../../../helpers/api';
+import useAuthenticatedApi from '../../../hooks/useAuthenticatedApi';
 
 const limit = 100;
 const defaultErrorMessage =
   'Something went wrong while fetching your campaigns';
 
-const useCampaigns = (accountNumber: string | undefined, accessToken: string) => {
-  const queryKey = `campaigns${accountNumber}${accessToken}`;
+const useCampaigns = (accountNumber: string | undefined, credentialsKey: string | undefined) => {
+  const { fetchCampaigns } = useAuthenticatedApi();
+  const queryKey = `campaigns${accountNumber}${credentialsKey}`;
 
   const account = accountNumber!
 
@@ -17,7 +18,7 @@ const useCampaigns = (accountNumber: string | undefined, accessToken: string) =>
         limit,
         accountNumber: account,
         cursor,
-        accessToken,
+        credentialsKey,
         defaultErrorMessage,
       }),
     {
