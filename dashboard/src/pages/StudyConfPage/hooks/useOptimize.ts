@@ -3,6 +3,7 @@ import { Notyf } from 'notyf';
 import useAuthenticatedApi from '../../../hooks/useAuthenticatedApi';
 import { useQueryClient } from 'react-query';
 import { queryKey } from './useStudyConf';
+import { OptimizeStudyApiResponse } from '../../../types/study';
 
 const useOptimize = (
 
@@ -12,7 +13,11 @@ const useOptimize = (
 
   const { optimizeStudy } = useAuthenticatedApi();
 
-  const { mutate: optimizeMutation, isLoading, isError, data } = useMutation(
+  const { mutate: optimizeMutation, isLoading, isError, data, error } = useMutation<
+    OptimizeStudyApiResponse,
+    Error,
+    { studySlug: string }
+  >(
     ({ studySlug }: { studySlug: string }) =>
 
       optimizeStudy({ studySlug }),
@@ -29,7 +34,7 @@ const useOptimize = (
           background: 'rgb(67 56 202)',
         });
       },
-      onError: (error: any) => {
+      onError: (error) => {
         queryClient.invalidateQueries([queryKey])
 
         // undo optimistic update...
@@ -48,6 +53,8 @@ const useOptimize = (
     optimize: optimizeMutation,
     data: data,
     isLoading: isLoading || !!queryClient.isFetching(),
+    isRunning: isLoading,
+    error,
     errorOnCreateStudyConf: isError,
   };
 };

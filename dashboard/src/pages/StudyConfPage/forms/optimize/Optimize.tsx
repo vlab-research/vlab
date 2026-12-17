@@ -18,7 +18,13 @@ const Optimize: React.FC<Props> = ({ id, globalData, study, facebookAccount }: P
   const params = useParams<{ studySlug: string }>();
   const studySlug = params.studySlug;
 
-  const { optimize, isLoading: isOptimizing, data: instructions } = useOptimize()
+  const {
+    optimize,
+    isLoading: isOptimizing,
+    isRunning,
+    error,
+    data: instructions,
+  } = useOptimize()
 
   const onClick = (): void => {
     optimize({ studySlug })
@@ -30,6 +36,20 @@ const Optimize: React.FC<Props> = ({ id, globalData, study, facebookAccount }: P
   return (
     <ConfWrapper>
       <PrimaryButton onClick={onClick} loading={isOptimizing}> Optimize </PrimaryButton>
+
+      {isRunning ? (
+        <p role="status" className="py-6 text-sm/6 text-gray-900">
+          Optimizing: reading your campaigns from Facebook and rebuilding this
+          study's reports. This usually takes one to three minutes. Keep this
+          page open.
+        </p>
+      ) : null}
+
+      {!isRunning && error ? (
+        <p role="alert" className="py-6 text-sm/6 text-red-700">
+          {error.message}
+        </p>
+      ) : null}
 
       {instructions ?
         <p className="py-6 text-sm/6 text-gray-900"> Given the current state of your campaigns on Facebook, please run the following instructions in order to optimize this study: </p>
