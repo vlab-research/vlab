@@ -1,14 +1,15 @@
 import { useInfiniteQuery } from 'react-query';
-import { fetchAds } from '../../../helpers/api';
+import useAuthenticatedApi from '../../../hooks/useAuthenticatedApi';
 
 const limit = 100;
 
 const useAds = (
   campaign: string | undefined,
-  accessToken: string,
+  credentialsKey: string | undefined,
 ) => {
 
-  const queryKey = `ads${campaign}${accessToken}`;
+  const { fetchAds } = useAuthenticatedApi();
+  const queryKey = `ads${campaign}${credentialsKey}`;
 
   const defaultErrorMessage =
     'Something went wrong while fetching the ads for this campaign';
@@ -22,7 +23,7 @@ const useAds = (
         limit,
         campaign: definiteCampaign,
         cursor,
-        accessToken,
+        credentialsKey,
         defaultErrorMessage,
       }),
     {

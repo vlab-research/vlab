@@ -131,12 +131,14 @@ export interface CreateUserApiResponse
   }> {}
 
 
+// adopt's Meta proxy response (adopt/adopt/server/meta.py `paged_get`).
 interface PaginatedFacebookResponse<Data> {
   data: Data;
   paging: {
-    before: string;
-    after: string;
-  }
+    after: string | null;
+    truncated: boolean;
+    pages_fetched: number;
+  };
 }
 
 export interface AdAccount {

@@ -455,210 +455,73 @@ const apiRequest = async <ApiResponse>(
   }
 };
 
-const facebookRequest = async <ApiResponse>(
-  path: string,
+interface MetaListParams {
+  limit: number;
+  cursor: Cursor;
+  // The name of the Facebook credential to read with, i.e. the value that goes
+  // in a study's `general.credentials_key`. Required by adopt only when the
+  // user has more than one Facebook credential.
+  credentialsKey?: string;
+  accessToken: string;
+  defaultErrorMessage: string;
+}
+
+// Meta is read through adopt's proxy (adopt/adopt/server/meta.py), which uses
+// the stored Facebook token server-side: the token never reaches the browser.
+// adopt follows Graph's cursors itself, so `paging.after` is only set when it
+// stopped at its page cap.
+const metaRequest = <ApiResponse>(
+  resource: string,
   {
-    defaultErrorMessage = 'Something went wrong.',
-    method = 'GET',
-    body,
+    limit,
+    cursor,
+    credentialsKey,
+    accessToken,
+    defaultErrorMessage,
+  }: MetaListParams,
+  extraParams: Record<string, string> = {}
+) => {
+  const queryParams: Record<string, string> = {
+    ...extraParams,
+    limit: String(limit),
+  };
+  if (credentialsKey) {
+    queryParams['credentials_key'] = credentialsKey;
+  }
+  if (cursor) {
+    queryParams['after'] = cursor;
+  }
+
+  return apiRequest<ApiResponse>(`/${orgPrefix()}/meta/${resource}`, {
     queryParams,
     accessToken,
-    expectedStatusCodes,
-  }: {
-    defaultErrorMessage?: string;
-    method?: 'GET' | 'POST' | 'DELETE';
-    body?: object;
-    accessToken: string;
-    queryParams?: any;
-    expectedStatusCodes?: number[];
-  }
-) => {
-  const requestBody = body ? JSON.stringify(body) : undefined;
-  const requestHeaders: HeadersInit = {};
-  if (requestBody) {
-    requestHeaders['Content-Type'] = 'application/json';
-  }
-
-  //TODO Handle when access token is not set
-  queryParams['access_token'] = accessToken;
-  const q = new URLSearchParams(queryParams).toString();
-  path = `${path}?${q}`;
-
-  const baseURL = `https://graph.facebook.com/${process.env.REACT_APP_FACEBOOK_API_VERSION}`;
-
-  try {
-    const response = await fetchWithTimeout(path, {
-      timeout: 10000,
-      headers: requestHeaders,
-      method,
-      body: requestBody,
-      baseURL: baseURL,
-    });
-
-    const isExpectedResponse = expectedStatusCodes
-      ? expectedStatusCodes.includes(response.status)
-      : response.ok;
-
-    if (!isExpectedResponse) {
-      throw new Error(await getErrorMessageFor(response, defaultErrorMessage));
-    }
-
-    // 204 is no content so we just return an empty type
-    if (response.status === 204) {
-      return {} as Promise<ApiResponse>;
-    }
-
-    return response.json() as Promise<ApiResponse>;
-  } catch (err: any) {
-    if (err.name === 'AbortError') {
-      throw new Error(defaultErrorMessage);
-    }
-
-    throw err;
-  }
-};
-
-export const fetchAdAccounts = ({
-  limit,
-  cursor,
-  accessToken,
-  defaultErrorMessage,
-}: {
-  limit: number;
-  cursor: Cursor;
-  accessToken: string;
-  defaultErrorMessage: string;
-}) => {
-  const params: any = {
-    limit,
-    pretty: 0,
-    fields: 'name, id, account_id',
-    access_token: accessToken,
-  };
-  if (cursor) {
-    params['cursor'] = cursor;
-  }
-
-  const path = `/me/adaccounts`;
-
-  return facebookRequest<AdAccountsApiResponse>(path, {
-    queryParams: params,
-    accessToken,
     defaultErrorMessage,
+    baseURL: process.env.REACT_APP_CONF_SERVER_URL,
   });
 };
+
+export const fetchAdAccounts = (params: MetaListParams) =>
+  metaRequest<AdAccountsApiResponse>('adaccounts', params);
 
 export const fetchCampaigns = ({
-  limit,
-  cursor,
-  accessToken,
   accountNumber,
-  defaultErrorMessage,
-}: {
-  limit: number;
-  cursor: Cursor;
-  accessToken: string;
-  accountNumber: string;
-  defaultErrorMessage: string;
-}) => {
-  const params: any = {
-    limit,
-    pretty: 0,
-    fields: 'name, id',
-    access_token: accessToken,
-  };
-  if (cursor) {
-    params['cursor'] = cursor;
-  }
-
-  const path = `/act_${accountNumber}/campaigns`;
-
-  return facebookRequest<CampaignsApiResponse>(path, {
-    queryParams: params,
-    accessToken,
-    defaultErrorMessage,
+  ...params
+}: MetaListParams & { accountNumber: string }) =>
+  metaRequest<CampaignsApiResponse>('campaigns', params, {
+    account: accountNumber,
   });
-};
 
-export const fetchAdsets = async ({
-  limit,
-  cursor,
-  accessToken,
+export const fetchAdsets = ({
   campaign,
-  defaultErrorMessage,
-}: {
-  limit: number;
-  cursor: Cursor;
-  accessToken: string;
-  campaign: string;
-  defaultErrorMessage: string;
-}) => {
-  const params: any = {
-    limit,
-    pretty: 0,
-    fields: 'name, id, targeting',
-    access_token: accessToken,
-  };
-  if (cursor) {
-    params['cursor'] = cursor;
-  }
+  ...params
+}: MetaListParams & { campaign: string }) =>
+  metaRequest<AdsetsApiResponse>('adsets', params, { campaign });
 
-  const path = `/${campaign}/adsets`;
-
-  return facebookRequest<AdsetsApiResponse>(path, {
-    queryParams: params,
-    accessToken,
-    defaultErrorMessage,
-  });
-};
-
-
-export const fetchAds = async ({
-  limit,
-  cursor,
-  accessToken,
+export const fetchAds = ({
   campaign,
-  defaultErrorMessage,
-}: {
-  limit: number;
-  cursor: Cursor;
-  accessToken: string;
-  campaign: string;
-  defaultErrorMessage: string;
-}) => {
-
-  const creativeFields = [
-    "id",
-    "name",
-    "actor_id",
-    "asset_feed_spec",
-    "degrees_of_freedom_spec",
-    "effective_instagram_media_id",    
-    "effective_object_story_id",    
-    "instagram_user_id",
-    "object_story_spec",
-    "contextual_multi_ads",
-    "thumbnail_url",
-  ].join(",")
-
-  const params: any = {
-    limit,
-    pretty: 0,
-    fields: `id,name,creative{${creativeFields}}`,
-    access_token: accessToken,
-  };
-  if (cursor) {
-    params['cursor'] = cursor;
-  }
-
-  const path = `/${campaign}/ads`;
-
-  return facebookRequest<AdsApiResponse>(path, {
-    queryParams: params,
-    accessToken,
-    defaultErrorMessage,
-  });
-};
+  ...params
+}: MetaListParams & { campaign: string }) =>
+  metaRequest<AdsApiResponse>('ads', params, { campaign });
 
 const getErrorMessageFor = async (
   errorResponse: Response,
@@ -678,11 +541,13 @@ const getErrorMessageFor = async (
     return "There was an error with the data submitted. Please check your information and try again or contact your administrator"
   }
 
-  // The Go api answers with {error: {message, code}}; adopt with {detail: …}.
+  // The Go api answers with {error: {message, code}}; adopt with {detail: …},
+  // where detail is a string or, for Meta rejections, {message, meta_error}.
   return (
     responseBody.error?.message ||
     (typeof responseBody.error === 'string' ? responseBody.error : '') ||
-    responseBody.detail ||
+    (typeof responseBody.detail === 'string' ? responseBody.detail : '') ||
+    responseBody.detail?.message ||
     defaultErrorMessage
   );
 };
@@ -783,4 +648,8 @@ export const authenticatedApiCalls = {
   fetchStudyErrors,
   fetchAdAttributions,
   fetchStudyRecruitmentStats,
+  fetchAdAccounts,
+  fetchCampaigns,
+  fetchAdsets,
+  fetchAds,
 };

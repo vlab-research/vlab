@@ -45,9 +45,8 @@ const General: React.FC<Props> = ({ id, localData, study, facebookAccount }: Pro
     'general'
   );
 
-  const credentials: any = facebookAccount.connectedAccount?.credentials
-  const accessToken = credentials?.access_token;
-  const { adAccounts, query } = useAdAccounts(accessToken)
+  const credentialsKey = facebookAccount?.name;
+  const { adAccounts, query } = useAdAccounts(credentialsKey)
 
   if (query.isLoading) {
     return (

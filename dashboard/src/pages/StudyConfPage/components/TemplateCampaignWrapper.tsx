@@ -26,13 +26,12 @@ export const TemplateCampaignWrapper: React.FC<Props> = ({
 }: Props) => {
 
 
-  const credentials: any = facebookAccount.connectedAccount?.credentials
-  const accessToken = credentials?.access_token;
+  const credentialsKey = facebookAccount?.name;
 
   const adAccount = globalData && globalData.general?.ad_account
 
   const { campaigns, query: campaignsQuery } =
-    useCampaigns(adAccount, accessToken);
+    useCampaigns(adAccount, credentialsKey);
 
   const [templateCampaign, setTemplateCampaign] = useState<string>(existingCampaign || "");
 

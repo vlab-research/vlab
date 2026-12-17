@@ -4,7 +4,7 @@ import { useQueryClient } from 'react-query';
 import SubmitButton from '../../components/SubmitButton';
 import Variable from './Variable';
 import { TemplateCampaignContext, TemplateCampaignWrapper } from '../../components/TemplateCampaignWrapper'
-import useAdsets from '../../hooks/useAdsets';
+import useAdsets, { adsetsQueryKey } from '../../hooks/useAdsets';
 import ErrorPlaceholder from '../../../../components/ErrorPlaceholder';
 import ConfWrapper from '../../components/ConfWrapper';
 import LoadingPage from '../../../../components/LoadingPage';
@@ -64,12 +64,11 @@ const Variables: React.FC<Props> = ({
     localData ? localData : initialState
   );
 
-  const credentials: any = facebookAccount.connectedAccount?.credentials
-  const accessToken = credentials?.access_token;
+  const credentialsKey = facebookAccount?.name;
 
   const templateCampaign = useContext(TemplateCampaignContext)
 
-  const { adsets, query: adsetsQuery } = useAdsets(templateCampaign!, accessToken);
+  const { adsets, query: adsetsQuery } = useAdsets(templateCampaign!, credentialsKey);
   const queryClient = useQueryClient();
 
   const metaAvailable = (adsets?.length ?? 0) > 0;
@@ -79,9 +78,9 @@ const Variables: React.FC<Props> = ({
   const metaLastPulledAt: number | null = adsetsQuery.dataUpdatedAt ?? null;
 
   const handleRefreshFromMeta = async () => {
-    const adsetsQueryKey = `adsets${templateCampaign}${accessToken}`;
-    await queryClient.invalidateQueries(adsetsQueryKey);
-    await queryClient.refetchQueries(adsetsQueryKey);
+    const queryKey = adsetsQueryKey(templateCampaign, credentialsKey);
+    await queryClient.invalidateQueries(queryKey);
+    await queryClient.refetchQueries(queryKey);
   };
 
   const hasEmptyTargeting = formData.some(variable =>
