@@ -135,15 +135,24 @@ API pods stay request-only. This is also what exports do.
 
 ## Deploy order
 
-1. Merge. The dashboard deploys from main on Netlify at once, and needs the
-   new routes, so steps 2–4 must follow promptly (until then Optimize answers
-   404 in production).
+Backend before dashboard: the new dashboard needs the new routes, while the
+old dashboard keeps working against the new backend (`GET /{org}/optimize/
+{slug}` is unchanged). Netlify publishes main as soon as it is merged, so
+either pause auto-publishing on Netlify for the merge, or accept that
+Optimize answers 404 in production until step 4 finishes.
+
+1. Merge to main.
 2. Migration image: `make release SERVICE=vlab-migrations VERSION=v0.5.0`.
 3. adopt image: `make release SERVICE=adopt VERSION=v0.1.104`.
-4. Bump `devops/values/toixo-prod.yaml` (`versionAdopt`, `migrations.tag`) and
-   `helm upgrade vlab helm -f values/toixo-prod.yaml -n vprod`: the
-   pre-upgrade hook applies the migration, then the new conf-dashboard and the
-   new `optimize-worker` roll.
+4. In `devops/values/toixo-prod.yaml` set `versionAdopt: v0.1.104` and
+   `migrations.tag: v0.5.0`, commit, then `cd devops && helm upgrade vlab
+   helm -f values/toixo-prod.yaml -n vprod`. The pre-upgrade hook applies the
+   migration before any pod rolls; then conf-dashboard rolls and the new
+   `optimize-worker` deployment starts.
+5. Check: `kubectl -n vprod get deploy vlab-optimize-worker`, its logs show
+   "Starting 2 optimize worker thread(s)", and Optimize on a study goes
+   Queued → Optimizing → plan.
+6. Unpause Netlify (if paused) so the dashboard publishes.
 
-To keep production working in between, do 2–4 before merging, from the
-branch's commit (`scripts/release.sh <service> <version> <sha>`).
+Rollback: the dashboard is the only caller of the new routes, so reverting
+the dashboard alone restores the old flow; the table can stay.
