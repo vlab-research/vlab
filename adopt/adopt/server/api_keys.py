@@ -305,6 +305,12 @@ def required_scope(method: str, path: str) -> Optional[str]:
     area = segments[1]
 
     if area == "optimize":
+        # /{org_id}/optimize/{slug}/runs[/...]: starting a run is a POST that
+        # only plans -- the same work as `GET /{org}/optimize/{slug}` -- so it
+        # is pinned to read, as `validate` is. Applying an instruction is what
+        # spends money, and stays `optimize:write`.
+        if len(segments) > 3 and segments[3] == "runs":
+            return f"optimize:{READ}"
         return f"optimize:{action}"
 
     # /{org_id}/meta/... — every route under here is the Graph proxy, including

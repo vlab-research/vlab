@@ -7,8 +7,7 @@ WHY THIS EXISTS
 ---------------
 
 Three pieces of study authoring need to read Meta before they can write vlab
-config, and today all three happen in the browser with the researcher's
-Facebook token (`facebookRequest`, `dashboard/src/helpers/api.ts:412`):
+config:
 
 * the ad-account list, to fill in `general.ad_account`;
 * a template campaign's ad sets, whose `targeting` is what
@@ -17,21 +16,20 @@ Facebook token (`facebookRequest`, `dashboard/src/helpers/api.ts:412`):
 * a template ad's `creative` blob, which is stored verbatim as
   `creatives[].template`.
 
-An agent holding a vlab API key could do none of that without also being handed
-the researcher's Facebook token — a credential with a far wider blast radius
-than the vlab key, no expiry the agent controls, and no way to revoke it
-without disconnecting the researcher's account. So the server reads Meta
-instead, with the token it already stores, and the agent never sees it.
+Doing that in the browser or in an agent would mean handing either one the
+researcher's Facebook token — a credential with a far wider blast radius than a
+vlab login or API key, no expiry the caller controls, and no way to revoke it
+without disconnecting the researcher's account. So the server reads Meta with
+the token it already stores, and neither the dashboard nor an agent ever sees
+it.
 
-THE CONTRACT IS THE DASHBOARD'S
--------------------------------
+ONE CONTRACT FOR BOTH CALLERS
+-----------------------------
 
-Paths, `fields` lists and response shape are lifted from the four
-`facebookRequest` callers in `dashboard/src/helpers/api.ts:475-615` so that the
-dashboard could later be repointed here without a client change. Where this
-diverges it is deliberate and marked; there are exactly three divergences, all
-below: `after` instead of `cursor` (the dashboard's cursor param is inert),
-ads addressable by ad set as well as campaign, and a standalone creative route.
+The dashboard (`metaRequest` in `dashboard/src/helpers/api.ts`) and agents read
+Meta through these same routes, with the same `fields` lists and response
+shape. Pagination uses Graph's own `after` cursor, ads are addressable by ad
+set as well as by campaign, and an ad's creative has a route of its own.
 
 WHY NOT `facebook/api.py`
 -------------------------
@@ -76,10 +74,8 @@ env = Env()
 # Limits
 # --------------------------------------------------------------------------
 
-# A researcher waiting on the dashboard gets 10s (`facebookRequest`'s
-# AbortController). An agent can afford more, and a page cap means we may make
-# several round trips inside one request, so this is the budget for ONE Graph
-# call, not for the handler.
+# A page cap means we may make several round trips inside one request, so
+# this is the budget for ONE Graph call, not for the handler.
 GRAPH_TIMEOUT_SECONDS = 20
 
 # The pagination decision, stated once (docs: documentation/agent-api.md).

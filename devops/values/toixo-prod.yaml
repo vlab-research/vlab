@@ -82,6 +82,23 @@ services:
     env: {}
 
 
+# Queue workers (devops/helm/templates/workers.yaml): deployments that poll the
+# database, with no Service or Ingress.
+workers:
+  # Computes Optimize plans queued by conf-dashboard. planning/optimize-runs.md
+  - name: optimize-worker
+    replicaCount: 1
+    image:
+      repository: ghcr.io/vlab-research/adopt
+      tag: *vadopt
+      pullPolicy: Always
+    resources: {}
+    args:
+      - python
+      - -m
+      - adopt.server.optimize_worker
+    livenessFile: /tmp/optimize-worker-alive
+
 # TODO: change to mapping to allow merging.
 cronjobs:
   - name: source-typeform

@@ -4,7 +4,8 @@ import PrimaryButton from '../../../../components/PrimaryButton';
 import { GlobalFormData, CreateStudy as StudyType } from '../../../../types/conf';
 import ConfWrapper from '../../components/ConfWrapper';
 import { Account } from '../../../../types/account';
-import useOptimize from '../../hooks/useOptimize';
+import { OptimizeRun } from '../../../../types/study';
+import useOptimizeRun from '../../hooks/useOptimizeRun';
 import Instruction from './Instruction';
 
 interface Props {
@@ -14,35 +15,61 @@ interface Props {
   facebookAccount: Account;
 }
 
-const Optimize: React.FC<Props> = ({ id, globalData, study, facebookAccount }: Props) => {
+export const formatElapsed = (seconds: number): string => {
+  const s = Math.max(0, Math.round(seconds));
+  return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${s % 60}s`;
+};
+
+const progressMessage = (run: OptimizeRun | null): string => {
+  if (!run || run.status === 'Requested') {
+    return 'Queued: waiting for a worker to start computing the plan.';
+  }
+  return (
+    'Optimizing: reading your campaigns from Facebook and rebuilding this ' +
+    "study's reports. This usually takes one to three minutes; you can leave " +
+    `this page and come back. Running for ${formatElapsed(run.age_seconds)}.`
+  );
+};
+
+const Optimize: React.FC<Props> = () => {
   const params = useParams<{ studySlug: string }>();
   const studySlug = params.studySlug;
 
-  const { optimize, isLoading: isOptimizing, data: instructions } = useOptimize()
-
-  const onClick = (): void => {
-    optimize({ studySlug })
-  };
-
-  // TODO: add checks for valid studyconf, make sure everything is good.
-  // and/or just do that on the backend, which it already does...
+  const { start, run, isActive, isLoadingLatest, instructions, error } =
+    useOptimizeRun(studySlug);
 
   return (
     <ConfWrapper>
-      <PrimaryButton onClick={onClick} loading={isOptimizing}> Optimize </PrimaryButton>
+      <PrimaryButton onClick={start} loading={isActive || isLoadingLatest}>
+        Optimize
+      </PrimaryButton>
 
-      {instructions ?
-        <p className="py-6 text-sm/6 text-gray-900"> Given the current state of your campaigns on Facebook, please run the following instructions in order to optimize this study: </p>
-        : null}
+      {isActive ? (
+        <p role="status" className="py-6 text-sm/6 text-gray-900">
+          {progressMessage(run)}
+        </p>
+      ) : null}
 
+      {!isActive && error ? (
+        <p role="alert" className="py-6 text-sm/6 text-red-700">
+          {error}
+        </p>
+      ) : null}
 
-      {instructions?.data.map((instruction: any, i: number) => {
-        return (
-          <Instruction instruction={instruction} key={i} studySlug={studySlug} />
-        )
-      }
+      {instructions ? (
+        <p className="py-6 text-sm/6 text-gray-900">
+          {instructions.length
+            ? 'Given the current state of your campaigns on Facebook, please run the following instructions in order to optimize this study:'
+            : 'There is nothing to change on Facebook right now.'}
+          {run?.finished_at
+            ? ` (Planned at ${new Date(run.finished_at).toLocaleTimeString()}.)`
+            : null}
+        </p>
+      ) : null}
 
-      )}
+      {instructions?.map((instruction, i) => (
+        <Instruction instruction={instruction} key={i} studySlug={studySlug} />
+      ))}
     </ConfWrapper>
   );
 };
